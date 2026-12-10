@@ -1,0 +1,149 @@
+/** Fakes shared by the unit tests and the e2e script. */
+import { appendFileSync, mkdirSync, mkdtempSync, writeFileSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
+import type { ChatPort } from './bridge'
+import type { DiscordApi, Member } from './discord-api'
+import type { ForkOpts, HeadlessOpts, RestartOpts, Runner } from './runner'
+import type { LiveSession } from './inbox'
+import type { SessionRecord } from './registry'
+
+export function tempDir(prefix: string): string {
+  return mkdtempSync(join(tmpdir(), prefix))
+}
+
+/** A fake ~/.claude with a projects folder; returns helpers to write transcripts and live sessions. */
+export function fakeClaudeHome(root: string = tempDir('cd-claude-')) {
+  mkdirSync(join(root, 'projects', '-work-demo'), { recursive: true })
+  mkdirSync(join(root, 'sessions'), { recursive: true })
+  const transcript = (sid: string) => join(root, 'projects', '-work-demo', `${sid}.jsonl`)
+  return {
+    root,
+    transcript,
+    write(sid: string, entries: object[]) {
+      writeFileSync(transcript(sid), entries.map((e) => JSON.stringify(e) + '\n').join(''))
+    },
+    append(sid: string, entries: object[]) {
+      appendFileSync(transcript(sid), entries.map((e) => JSON.stringify(e) + '\n').join(''))
+    },
+    live(s: LiveSession) {
+      writeFileSync(join(root, 'sessions', `${s.pid}.json`), JSON.stringify(s))
+    },
+  }
+}
+
+export type Posted = { chatId: string; text: string }
+
+export function fakeChat(names: Record<string, string> = {}) {
+  const posted: Posted[] = []
+  const chat: ChatPort = {
+    async send(chatId, text) {
+      if (text.length > 2000) throw new Error('message over 2000 characters')
+      posted.push({ chatId, text })
+    },
+    async chatName(chatId) {
+      return names[chatId] ?? chatId
+    },
+    async userName() {
+      return 'Alara'
+    },
+  }
+  return { chat, posted }
+}
+
+export function fakeRunner(hooks: Partial<{ headless: (o: HeadlessOpts) => void | Promise<void>; fork: (o: ForkOpts) => { sessionId: string; jobId: string; cwd: string } }> = {}) {
+  const calls: { fn: string; opts: unknown }[] = []
+  const runner: Runner = {
+    async headless(o) {
+      calls.push({ fn: 'headless', opts: o })
+      await hooks.headless?.(o)
+    },
+    async fork(o) {
+      calls.push({ fn: 'fork', opts: o })
+      return hooks.fork?.(o) ?? { sessionId: 'fork-sid', jobId: 'abcd1234', cwd: `${o.cwd}/.claude/worktrees/${o.worktree ?? ''}` }
+    },
+    async restart(o: RestartOpts) {
+      calls.push({ fn: 'restart', opts: o })
+    },
+    async remove(jobId) {
+      calls.push({ fn: 'remove', opts: jobId })
+    },
+    async gitRoot(cwd) {
+      return cwd
+    },
+  }
+  return { runner, calls }
+}
+
+export function fakeApi(members: Member[] = []) {
+  const calls: { fn: string; args: unknown[] }[] = []
+  const rec = (fn: string, args: unknown[]) => calls.push({ fn, args })
+  let msg = 0
+  const api: DiscordApi = {
+    async getBotUser() {
+      rec('getBotUser', [])
+      return { id: 'BOT', username: 'clawd' }
+    },
+    async listGuilds() {
+      rec('listGuilds', [])
+      return [{ id: '200000000000000002', name: 'Home' }]
+    },
+    async createPrivateChannel(opts) {
+      rec('createPrivateChannel', [opts])
+      return { id: 'CH1', name: opts.name }
+    },
+    async addMember(...a) {
+      rec('addMember', a)
+    },
+    async removeMember(...a) {
+      rec('removeMember', a)
+    },
+    async findMember(guildId, handle) {
+      rec('findMember', [guildId, handle])
+      return members.find((m) => m.username === handle.replace(/^@/, '').toLowerCase()) ?? null
+    },
+    async createInvite(...a) {
+      rec('createInvite', a)
+      return { code: 'inv', url: 'https://discord.gg/inv' }
+    },
+    async deleteChannel(...a) {
+      rec('deleteChannel', a)
+    },
+    async sendMessage(...a) {
+      rec('sendMessage', a)
+      return { id: `M${++msg}` }
+    },
+    async createThread(channelId, name, from) {
+      rec('createThread', [channelId, name, from])
+      return { id: 'TH1', name }
+    },
+    async getUserName() {
+      return 'Alara'
+    },
+  }
+  return { api, calls }
+}
+
+export function record(name: string, extra: Partial<SessionRecord> = {}): SessionRecord {
+  return {
+    name,
+    kind: 'project',
+    cwd: '/work/demo',
+    claudeSessionId: `sid-${name}`,
+    members: [],
+    paused: false,
+    permissionMode: 'auto',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    ...extra,
+  }
+}
+
+let n = 0
+/** Transcript entries in the shapes Claude Code writes. */
+export const entry = {
+  prompt: (text: string, extra: object = {}) => ({ type: 'user', uuid: `u-${++n}`, timestamp: new Date().toISOString(), origin: { kind: 'human' }, promptSource: 'typed', message: { role: 'user', content: text }, ...extra }),
+  reply: (text: string, stop = 'end_turn') => ({ type: 'assistant', uuid: `a-${++n}`, timestamp: new Date().toISOString(), message: { id: `m-${n}`, role: 'assistant', content: [{ type: 'text', text }], stop_reason: stop } }),
+  peer: (text: string, msgId: string) => ({ type: 'user', uuid: `p-${++n}`, timestamp: new Date().toISOString(), isMeta: true, origin: { kind: 'peer', from: 'claude-discord', msg_id: msgId }, message: { role: 'user', content: `Another Claude session sent a message:\n${text}` } }),
+  headless: (text: string) => ({ type: 'user', uuid: `h-${++n}`, timestamp: new Date().toISOString(), promptSource: 'sdk', message: { role: 'user', content: text } }),
+  enqueue: (text: string) => ({ type: 'queue-operation', operation: 'enqueue', timestamp: new Date().toISOString(), content: text }),
+}

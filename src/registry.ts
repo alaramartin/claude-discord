@@ -16,14 +16,15 @@ export type SessionRecord = {
   /** Thread: the project session's name. */
   parent?: string
   cwd: string
-  claudeSessionId?: string
+  /** The Claude Code session id this record is linked to. */
+  claudeSessionId: string
   /** Project: its channel. Thread: the parent's channel. */
   channelId?: string
   /** Thread only. */
   threadId?: string
   /** Discord user ids allowed to talk, besides the owner. Thread sessions use the parent's list. */
   members: string[]
-  /** Cut off: nothing from Discord is delivered. */
+  /** Cut off: nothing from Discord is delivered and nothing is posted to Discord. */
   paused: boolean
   model?: string
   effort?: Effort
@@ -80,20 +81,24 @@ export function setProjectPaused(records: SessionRecord[], project: string, paus
     .map((r) => ({ ...r, paused }))
 }
 
-/** Thread record for a branch of `parent`, inheriting its cwd, channel, model, effort and mode. */
+/** Name for a new branch of `parent`: "<project>--<slug>", made unique. */
+export function threadName(parent: SessionRecord, branch: string, taken: Iterable<string>): string {
+  return uniqueName(`${parent.name}--${slugify(branch)}`, taken)
+}
+
+/** Thread record for a branch of `parent`, inheriting its channel, model, effort and mode. */
 export function newThreadRecord(
   parent: SessionRecord,
-  branch: string,
-  threadId: string,
-  taken: Iterable<string>,
+  fork: { name: string; threadId: string; claudeSessionId: string; cwd: string },
   now: Date = new Date(),
 ): SessionRecord {
-  const name = uniqueName(`${parent.name}--${slugify(branch)}`, taken)
+  const { name, threadId } = fork
   const rec: SessionRecord = {
     name,
     kind: 'thread',
     parent: parent.name,
-    cwd: parent.cwd,
+    cwd: fork.cwd,
+    claudeSessionId: fork.claudeSessionId,
     channelId: parent.channelId,
     threadId,
     members: [],
@@ -115,6 +120,10 @@ export type Registry = {
   /** Atomic write: temp file in the same directory, then rename. */
   put(record: SessionRecord): void
   update(name: string, patch: Partial<SessionRecord>): SessionRecord
+  remove(name: string): void
+  /** Uuid of the last transcript entry already handled for Discord, kept beside the record. */
+  getCursor(name: string): string | null
+  setCursor(name: string, uuid: string): void
 }
 
 function ensureDir(dir: string): void {
@@ -150,7 +159,8 @@ function isRecord(v: unknown): v is SessionRecord {
     typeof r === 'object' &&
     typeof r.name === 'string' &&
     (r.kind === 'project' || r.kind === 'thread') &&
-    typeof r.cwd === 'string'
+    typeof r.cwd === 'string' &&
+    typeof r.claudeSessionId === 'string'
   )
 }
 
@@ -165,6 +175,11 @@ function normalize(r: SessionRecord): SessionRecord {
 
 export function openRegistry(home: string): Registry {
   const sessionsDir = join(home, 'sessions')
+  const cursorsDir = join(home, 'cursors')
+  const cursorPath = (name: string) => {
+    if (!isValidName(name)) throw new Error(`invalid session name: ${JSON.stringify(name)}`)
+    return join(cursorsDir, name)
+  }
   const configPath = join(home, 'config.json')
   const recordPath = (name: string) => {
     if (!isValidName(name)) throw new Error(`invalid session name: ${JSON.stringify(name)}`)
@@ -217,6 +232,22 @@ export function openRegistry(home: string): Registry {
       }
       reg.put(next)
       return next
+    },
+    remove(name) {
+      rmSync(recordPath(name), { force: true })
+      rmSync(cursorPath(name), { force: true })
+    },
+    getCursor(name) {
+      try {
+        return readFileSync(cursorPath(name), 'utf8').trim() || null
+      } catch {
+        return null
+      }
+    },
+    setCursor(name, uuid) {
+      ensureDir(home)
+      ensureDir(cursorsDir)
+      writeAtomic(cursorPath(name), uuid + '\n')
     },
   }
   return reg

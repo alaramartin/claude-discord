@@ -1,0 +1,251 @@
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'fs'
+import { homedir } from 'os'
+import { join } from 'path'
+import { Glob } from 'bun'
+
+/** Claude Code's own state directory: env CLAUDE_CONFIG_DIR, else ~/.claude. */
+export function claudeHome(env: Record<string, string | undefined> = process.env): string {
+  return env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
+}
+
+/** Prefix on every message the bridge gives Claude. User entries starting with it are never posted back. */
+export const DISCORD_PREFIX = '[Discord '
+/** Prefix on primers and other text claude-discord sends that nobody on Discord needs to see. */
+export const TOOL_PREFIX = '[claude-discord]'
+
+/** Transcript path for a session id, or null. The project folder is not always the cwd slug, so search them all. */
+export function findTranscript(home: string, sessionId: string): string | null {
+  if (!/^[0-9a-f-]{8,64}$/i.test(sessionId)) return null
+  const dir = join(home, 'projects')
+  if (!existsSync(dir)) return null
+  for (const rel of new Glob(`*/${sessionId}.jsonl`).scanSync({ cwd: dir, onlyFiles: true })) return join(dir, rel)
+  return null
+}
+
+export type Entry = Record<string, any>
+
+/** Something from a transcript that people on Discord should see. */
+export type Item = {
+  uuid: string
+  /** 'prompt': typed by the owner on their computer. 'reply': Claude's text that ended a turn. */
+  kind: 'prompt' | 'reply'
+  text: string
+  ts: string
+}
+
+/** Remove <system-reminder> blocks and surrounding whitespace. */
+export function stripReminders(text: string): string {
+  return text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim()
+}
+
+function contentText(content: unknown): string | null {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return null
+  if (content.some((b) => b?.type === 'tool_result')) return null
+  return content
+    .filter((b) => b?.type === 'text' && typeof b.text === 'string')
+    .map((b) => b.text)
+    .join('\n')
+}
+
+/** Text of a user entry as the owner typed it, if the entry is a typed prompt. */
+export function promptText(e: Entry): string | null {
+  if (e.type !== 'user' || e.isMeta) return null
+  if (e.origin?.kind !== 'human') return null
+  const raw = contentText(e.message?.content)
+  if (raw === null) return null
+  const text = stripReminders(raw)
+  return text || null
+}
+
+/**
+ * Decide what an entry means for Discord. Only typed prompts and turn-ending assistant text count.
+ * Peer messages, tool results, task notifications, meta entries, headless turns (no origin) and
+ * anything starting with the Discord or claude-discord prefix are never posted.
+ */
+export function classify(e: Entry): Item | null {
+  if (typeof e?.uuid !== 'string') return null
+  const ts = typeof e.timestamp === 'string' ? e.timestamp : ''
+  if (e.type === 'user') {
+    const text = promptText(e)
+    if (!text || text.startsWith(DISCORD_PREFIX) || text.startsWith(TOOL_PREFIX)) return null
+    return { uuid: e.uuid, kind: 'prompt', text, ts }
+  }
+  if (e.type === 'assistant') {
+    const m = e.message
+    if (m?.stop_reason !== 'end_turn' || !Array.isArray(m.content)) return null
+    const text = m.content
+      .filter((b: any) => b?.type === 'text' && typeof b.text === 'string')
+      .map((b: any) => b.text)
+      .join('\n')
+      .trim()
+    if (!text) return null
+    return { uuid: e.uuid, kind: 'reply', text, ts }
+  }
+  return null
+}
+
+export function parseLines(text: string): Entry[] {
+  const out: Entry[] = []
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue
+    try {
+      out.push(JSON.parse(line))
+    } catch {}
+  }
+  return out
+}
+
+export function readEntries(path: string): Entry[] {
+  return parseLines(readFileSync(path, 'utf8'))
+}
+
+/** Items in a transcript, oldest first, deduped by uuid. With `until`, stop after that uuid. */
+export function history(entries: Entry[], until?: string | null): Item[] {
+  const seen = new Set<string>()
+  const out: Item[] = []
+  for (const e of entries) {
+    const item = classify(e)
+    if (item && !seen.has(item.uuid)) {
+      seen.add(item.uuid)
+      out.push(item)
+    }
+    if (until && e.uuid === until) break
+  }
+  return out
+}
+
+/** Uuid of the last entry that has one. */
+export function lastUuid(entries: Entry[]): string | null {
+  for (let i = entries.length - 1; i >= 0; i--) if (typeof entries[i].uuid === 'string') return entries[i].uuid
+  return null
+}
+
+/** Title and cwd from a transcript: the latest custom or AI title, else the last prompt. */
+export function transcriptInfo(entries: Entry[]): { title?: string; cwd?: string } {
+  let title: string | undefined
+  let fallback: string | undefined
+  let cwd: string | undefined
+  for (const e of entries) {
+    if (e.type === 'custom-title' && typeof e.customTitle === 'string') title = e.customTitle
+    else if (e.type === 'ai-title' && typeof e.aiTitle === 'string' && !title) title = e.aiTitle
+    else if (e.type === 'last-prompt' && typeof e.lastPrompt === 'string') fallback = e.lastPrompt
+    if (typeof e.cwd === 'string') cwd = e.cwd
+  }
+  const t = title ?? fallback
+  return { title: t ? t.replace(/\s+/g, ' ').slice(0, 80) : undefined, cwd }
+}
+
+/** Read the last `bytes` of a file and parse whole lines from it. */
+export function readTail(path: string, bytes = 256 * 1024): Entry[] {
+  const size = statSync(path).size
+  const start = Math.max(0, size - bytes)
+  const fd = openSync(path, 'r')
+  try {
+    const buf = Buffer.alloc(size - start)
+    readSync(fd, buf, 0, buf.length, start)
+    let text = buf.toString('utf8')
+    if (start > 0) text = text.slice(text.indexOf('\n') + 1)
+    return parseLines(text)
+  } finally {
+    closeSync(fd)
+  }
+}
+
+export type TailerOpts = {
+  /** Resume after this uuid. With no cursor, or one that is not in the file, start at the end. */
+  cursor?: string | null
+  /** Return everything written after this byte offset; the cursor is not used. */
+  startOffset?: number
+  /** Read from the start, skipping these uuids (a fork's copy of its parent's history). */
+  ignore?: Set<string>
+}
+
+/** Follows a transcript. `poll()` returns entries appended since the last call, deduped by uuid. */
+export class Tailer {
+  private offset = 0
+  private buf = ''
+  private started = false
+  private seen = new Set<string>()
+  private cursor: string | null
+
+  constructor(
+    readonly path: string,
+    opts: TailerOpts = {},
+  ) {
+    this.cursor = opts.cursor ?? null
+    if (opts.startOffset !== undefined) {
+      this.offset = opts.startOffset
+      this.started = true
+    }
+    if (opts.ignore) {
+      this.seen = new Set(opts.ignore)
+      this.started = true
+    }
+  }
+
+  /** Byte offset reached so far. */
+  get position(): number {
+    return this.offset
+  }
+
+  poll(): Entry[] {
+    let size: number
+    try {
+      size = statSync(this.path).size
+    } catch {
+      return []
+    }
+    if (size < this.offset) {
+      this.offset = 0
+      this.buf = ''
+    }
+    if (size === this.offset) {
+      // An empty file has nothing to skip: everything written later is new.
+      this.started = true
+      return []
+    }
+    const fd = openSync(this.path, 'r')
+    let chunk: string
+    try {
+      const b = Buffer.alloc(size - this.offset)
+      readSync(fd, b, 0, b.length, this.offset)
+      chunk = b.toString('utf8')
+    } finally {
+      closeSync(fd)
+    }
+    this.offset = size
+    this.buf += chunk
+    const cut = this.buf.lastIndexOf('\n')
+    if (cut < 0) return []
+    const entries = parseLines(this.buf.slice(0, cut))
+    this.buf = this.buf.slice(cut + 1)
+
+    if (!this.started) {
+      this.started = true
+      const i = this.cursor ? entries.findIndex((e) => e.uuid === this.cursor) : -1
+      for (const e of entries) if (typeof e.uuid === 'string') this.seen.add(e.uuid)
+      if (i < 0) return []
+      return entries.slice(i + 1)
+    }
+
+    const out: Entry[] = []
+    for (const e of entries) {
+      if (typeof e.uuid === 'string') {
+        if (this.seen.has(e.uuid)) continue
+        this.seen.add(e.uuid)
+      }
+      out.push(e)
+    }
+    return out
+  }
+}
+
+/** True when the entries show a peer message with this msg_id was queued or delivered. */
+export function sawDelivery(entries: Entry[], msgId: string, text: string): boolean {
+  return entries.some(
+    (e) =>
+      (e.type === 'user' && e.origin?.kind === 'peer' && e.origin?.msg_id === msgId) ||
+      (e.type === 'queue-operation' && e.operation === 'enqueue' && e.content === text),
+  )
+}

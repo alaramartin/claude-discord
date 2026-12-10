@@ -114,6 +114,25 @@ describe('requests', () => {
     expect(e.hint).toContain('Send Messages')
   })
 
+  test('createThread standalone and from a message', async () => {
+    const f = fake([json({ id: 'T1', name: 'fix' }), json({ id: 'M1', name: 'fix' })])
+    const api = createDiscordApi('t', f.impl)
+    expect(await api.createThread('C', ' fix ')).toEqual({ id: 'T1', name: 'fix' })
+    expect(f.calls[0].url).toBe(`${BASE}/channels/C/threads`)
+    expect(f.calls[0].body).toEqual({ name: 'fix', type: 11, auto_archive_duration: 10080 })
+    await api.createThread('C', 'fix', 'M1')
+    expect(f.calls[1].url).toBe(`${BASE}/channels/C/messages/M1/threads`)
+    expect(f.calls[1].body).toEqual({ name: 'fix', auto_archive_duration: 10080 })
+  })
+
+  test('getUserName prefers the global name', async () => {
+    const f = fake([json({ id: '1', username: 'al', global_name: 'Alara' }), json({ id: '2', username: 'bo', global_name: null })])
+    const api = createDiscordApi('t', f.impl)
+    expect(await api.getUserName('1')).toBe('Alara')
+    expect(await api.getUserName('2')).toBe('bo')
+    expect(f.calls[0].url).toBe(`${BASE}/users/1`)
+  })
+
   test('createInvite defaults and overrides', async () => {
     const f = fake([json({ code: 'abc' }), json({ code: 'def' })])
     const api = createDiscordApi('t', f.impl)

@@ -1,5 +1,7 @@
-import { basename, join } from 'path'
-import { existsSync } from 'fs'
+import { join, resolve } from 'path'
+import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'fs'
+import { homedir } from 'os'
+import { Glob } from 'bun'
 import { createDiscordApi, DiscordApiError, type DiscordApi } from './discord-api'
 import {
   EFFORTS,
@@ -7,8 +9,6 @@ import {
   openRegistry,
   projectOf,
   setProjectPaused,
-  slugify,
-  uniqueName,
   type Config,
   type Effort,
   type PermissionMode,
@@ -16,18 +16,28 @@ import {
   type SessionRecord,
 } from './registry'
 import { describeMode, parseModeWord } from './control'
-import type { Sessions } from './sessions'
+import { findLive, hostOf, HOST_LABEL, liveSessions } from './inbox'
+import { branchSession, findRecord, linkSession, type LinkDeps } from './link'
+import type { Runner } from './runner'
+import { readTail, transcriptInfo } from './transcript'
+import { LABEL, logPath, plistPath, plistText } from './launchd'
 
 export type CliDeps = {
   home: string
+  claudeHome: string
   env: Record<string, string | undefined>
-  cwd: string
   out: (line: string) => void
   /** Error lines; defaults to out. */
   err?: (line: string) => void
   makeApi: (token: string) => DiscordApi
-  sessions: Sessions
+  runner: Runner
+  isAlive?: (pid: number) => boolean
+  inject?: (socketPath: string, text: string) => Promise<string>
   now?: () => Date
+  timeZone?: string
+  postDelayMs?: number
+  /** Runs the bridge in the foreground; only the real CLI provides it. */
+  runBridge?: (token: string) => Promise<void>
 }
 
 class CliError extends Error {}
@@ -36,25 +46,26 @@ const fail = (msg: string): never => {
 }
 
 const USAGE = `usage: claude-discord <command>
-  setup --guild <id> --owner <id>
-  start [name] [--model m] [--effort e] [--mode auto|edits|ask|plan] [--detach]
-  channel create [--name n] [--invite handle]... [--session name]
-  channel invite <handle> [--session name]
-  channel remove <handle> [--session name]
-  channel off|on [--session name]
-  set model|effort|mode <value> [--session name]
+  setup --guild <server id> --owner <your user id>
+  sessions                                  list Claude sessions that can be linked
+  link [--session <id>] [--name n] [--channel-name n] [--invite handle]... [--history n]
+  unlink <name>
+  branch <name> [--session s] [--from-message id] [--task text]
+  channel invite <handle> [--session s]
+  channel remove <handle> [--session s]
+  channel off|on [--session s]
+  set model|effort|mode <value> [--session s]
   list
-  attach <name>
-  stop <name>`
+  bridge                                    run the bridge in the foreground
+  bridge install | bridge uninstall         run it at login with launchd
 
-type Parsed = { positional: string[]; flags: Map<string, string[]>; bools: Set<string> }
+--session takes a record name or a Claude session id. Inside a Claude session it defaults to that session.`
 
-const BOOL_FLAGS = new Set(['detach'])
+type Parsed = { positional: string[]; flags: Map<string, string[]> }
 
 function parseArgs(argv: string[]): Parsed {
   const positional: string[] = []
   const flags = new Map<string, string[]>()
-  const bools = new Set<string>()
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     if (a.startsWith('--')) {
@@ -65,10 +76,6 @@ function parseArgs(argv: string[]): Parsed {
         value = key.slice(eq + 1)
         key = key.slice(0, eq)
       }
-      if (BOOL_FLAGS.has(key)) {
-        bools.add(key)
-        continue
-      }
       if (value === undefined) {
         value = argv[++i]
         if (value === undefined) fail(`--${key} needs a value`)
@@ -78,14 +85,14 @@ function parseArgs(argv: string[]): Parsed {
       positional.push(a)
     }
   }
-  return { positional, flags, bools }
+  return { positional, flags }
 }
 
 const flag = (p: Parsed, name: string) => p.flags.get(name)?.at(-1)
 
 function parseMode(raw: string): PermissionMode {
   const m = parseModeWord(raw)
-  if (m === 'bypass') fail('bypass mode is not offered here; attach to the session and switch it there')
+  if (m === 'bypass') fail('bypass mode is not offered here; switch it in the session itself')
   if (!m) fail(`unknown mode "${raw}"; use auto, edits, ask or plan`)
   return m as PermissionMode
 }
@@ -115,12 +122,16 @@ async function dispatch(argv: string[], deps: CliDeps): Promise<void> {
   switch (cmd) {
     case 'setup':
       return setup(p, deps, reg)
-    case 'start':
-      return start(p, sub, deps, reg)
+    case 'sessions':
+      return sessions(deps, reg)
+    case 'link':
+      return link(p, deps, reg)
+    case 'unlink':
+      return unlink(sub, deps, reg)
+    case 'branch':
+      return branch(p, sub, deps, reg)
     case 'channel':
       switch (sub) {
-        case 'create':
-          return channelCreate(p, deps, reg)
         case 'invite':
           return channelInvite(p, rest[0], deps, reg)
         case 'remove':
@@ -129,22 +140,18 @@ async function dispatch(argv: string[], deps: CliDeps): Promise<void> {
         case 'on':
           return channelPause(p, sub === 'off', deps, reg)
       }
-      return fail(`unknown channel command "${sub ?? ''}"; use create, invite, remove, off or on`)
+      return fail(`unknown channel command "${sub ?? ''}"; use invite, remove, off or on`)
     case 'set':
       return set(p, sub, rest[0], deps, reg)
     case 'list':
       return list(deps, reg)
-    case 'attach': {
-      const rec = requireRecord(reg, sub)
-      await deps.sessions.start(rec.name, { attach: true })
-      return
-    }
-    case 'stop': {
-      const rec = requireRecord(reg, sub)
-      await deps.sessions.stop(rec.name)
-      deps.out(`Stopped ${rec.name}.`)
-      return
-    }
+    case 'bridge':
+      if (sub === 'install') return bridgeInstall(deps)
+      if (sub === 'uninstall') return bridgeUninstall(deps)
+      if (sub) return fail(`unknown bridge command "${sub}"; use install or uninstall, or nothing to run it`)
+      if (!deps.runBridge) return fail('the bridge cannot run here')
+      needConfig(reg)
+      return deps.runBridge(token(deps))
     case undefined:
     case 'help':
     case '--help':
@@ -154,22 +161,25 @@ async function dispatch(argv: string[], deps: CliDeps): Promise<void> {
   fail(`unknown command "${cmd}"; run claude-discord help`)
 }
 
-function requireRecord(reg: Registry, name: string | undefined): SessionRecord {
-  if (!name) fail('session name required')
-  const rec = reg.get(name!)
-  if (!rec) fail(`no session named ${name}; see claude-discord list`)
+function sessionKey(p: Parsed, deps: CliDeps): string {
+  const key = flag(p, 'session') ?? deps.env.CLAUDE_CODE_SESSION_ID
+  if (!key) fail('no session: pass --session <name or id>, or run this inside a Claude session')
+  return key!
+}
+
+function recordFor(p: Parsed, deps: CliDeps, reg: Registry): SessionRecord {
+  const key = sessionKey(p, deps)
+  const rec = findRecord(reg, key)
+  if (!rec) fail(`session ${key} is not linked; see claude-discord list, or link it with claude-discord link`)
   return rec!
 }
 
-function sessionFor(p: Parsed, deps: CliDeps, reg: Registry): SessionRecord {
-  const name = flag(p, 'session') ?? deps.env.CLAUDE_DISCORD_SESSION
-  if (!name) fail('no session: pass --session <name> or run this inside a claude-discord session')
-  return requireRecord(reg, name)
-}
-
 function projectFor(p: Parsed, deps: CliDeps, reg: Registry): SessionRecord {
-  const rec = sessionFor(p, deps, reg)
-  return rec.kind === 'project' ? rec : requireRecord(reg, projectOf(rec))
+  const rec = recordFor(p, deps, reg)
+  if (rec.kind === 'project') return rec
+  const parent = reg.get(projectOf(rec))
+  if (!parent) fail(`the project of ${rec.name} is not linked any more`)
+  return parent!
 }
 
 function token(deps: CliDeps): string {
@@ -193,6 +203,21 @@ function needConfig(reg: Registry): Config {
   return c!
 }
 
+function linkDeps(deps: CliDeps, reg: Registry): LinkDeps {
+  return {
+    registry: reg,
+    claudeHome: deps.claudeHome,
+    api: deps.makeApi(token(deps)),
+    runner: deps.runner,
+    out: deps.out,
+    inject: deps.inject,
+    isAlive: deps.isAlive,
+    now: deps.now,
+    timeZone: deps.timeZone,
+    postDelayMs: deps.postDelayMs,
+  }
+}
+
 const SNOWFLAKE = /^\d{15,25}$/
 
 async function setup(p: Parsed, deps: CliDeps, reg: Registry): Promise<void> {
@@ -209,86 +234,89 @@ async function setup(p: Parsed, deps: CliDeps, reg: Registry): Promise<void> {
   deps.out(`Saved ${join(deps.home, 'config.json')}: server "${guild!.name}" (${guildId}), owner ${ownerId}, bot ${bot.username}.`)
 }
 
-async function start(p: Parsed, rawName: string | undefined, deps: CliDeps, reg: Registry): Promise<void> {
-  const records = reg.list()
-  const model = flag(p, 'model')
-  const effort = flag(p, 'effort')
-  const mode = flag(p, 'mode')
-
-  let rec: SessionRecord
-  const existing = rawName ? reg.get(slugify(rawName)) : null
-  if (existing && existing.kind === 'project' && existing.cwd === deps.cwd) {
-    rec = existing
-    if (model || effort || mode) fail(`${rec.name} already exists; change it with claude-discord set`)
-    deps.out(`Starting existing session ${rec.name} in ${rec.cwd}.`)
-  } else {
-    const name = uniqueName(slugify(rawName ?? basename(deps.cwd)), records.map((r) => r.name))
-    rec = {
-      name,
-      kind: 'project',
-      cwd: deps.cwd,
-      members: [],
-      paused: false,
-      permissionMode: mode ? parseMode(mode) : 'auto',
-      createdAt: (deps.now?.() ?? new Date()).toISOString(),
-    }
-    if (model) rec.model = model
-    if (effort) rec.effort = parseEffort(effort)
-    reg.put(rec)
-    deps.out(`Created session ${rec.name} in ${rec.cwd}.`)
+async function sessions(deps: CliDeps, reg: Registry): Promise<void> {
+  const linked = new Map(reg.list().map((r) => [r.claudeSessionId, r.name]))
+  const live = liveSessions(deps.claudeHome, deps.isAlive)
+  const rows: string[][] = [['SESSION ID', 'WHERE', 'LINKED', 'TITLE', 'FOLDER']]
+  const shown = new Set<string>()
+  for (const s of live) {
+    shown.add(s.sessionId)
+    const host = hostOf(s)
+    rows.push([s.sessionId, `${host}${s.status ? ` (${s.status})` : ''}`, linked.get(s.sessionId) ?? '-', s.name ?? '', s.cwd ?? ''])
   }
-  await deps.sessions.start(rec.name, { attach: !p.bools.has('detach') })
-  if (p.bools.has('detach')) deps.out(`Started ${rec.name} in the background. Attach with: claude-discord attach ${rec.name}`)
+  const dir = join(deps.claudeHome, 'projects')
+  const recent: { id: string; path: string; mtime: number }[] = []
+  if (existsSync(dir)) {
+    for (const rel of new Glob('*/*.jsonl').scanSync({ cwd: dir, onlyFiles: true })) {
+      const id = rel.split('/').at(-1)!.replace(/\.jsonl$/, '')
+      if (shown.has(id) || !/^[0-9a-f-]{36}$/.test(id)) continue
+      const path = join(dir, rel)
+      recent.push({ id, path, mtime: statSync(path).mtimeMs })
+    }
+  }
+  recent.sort((a, b) => b.mtime - a.mtime)
+  for (const r of recent.slice(0, 15)) {
+    let info: { title?: string; cwd?: string } = {}
+    try {
+      info = transcriptInfo(readTail(r.path))
+    } catch {}
+    rows.push([r.id, 'not running', linked.get(r.id) ?? '-', info.title ?? '', info.cwd ?? ''])
+  }
+  if (rows.length === 1) {
+    deps.out('No Claude sessions found.')
+    return
+  }
+  table(deps, rows)
+}
+
+function table(deps: CliDeps, rows: string[][]): void {
+  const widths = rows[0].map((_, i) => Math.max(...rows.map((row) => row[i].length)))
+  for (const row of rows) deps.out(row.map((c, i) => c.padEnd(widths[i])).join('  ').trimEnd())
+}
+
+async function link(p: Parsed, deps: CliDeps, reg: Registry): Promise<void> {
+  const sessionId = flag(p, 'session') ?? deps.env.CLAUDE_CODE_SESSION_ID
+  if (!sessionId) fail('no session: pass --session <id> (see claude-discord sessions), or run this inside a Claude session')
+  const config = needConfig(reg)
+  const limit = flag(p, 'history')
+  if (limit !== undefined && !/^\d+$/.test(limit)) fail('--history takes a number of messages')
+  await linkSession(linkDeps(deps, reg), {
+    config,
+    sessionId: sessionId!,
+    name: flag(p, 'name'),
+    channelName: flag(p, 'channel-name'),
+    invites: p.flags.get('invite') ?? [],
+    historyLimit: limit === undefined ? undefined : Number(limit),
+  })
+}
+
+async function unlink(name: string | undefined, deps: CliDeps, reg: Registry): Promise<void> {
+  if (!name) fail('usage: claude-discord unlink <name>')
+  const rec = findRecord(reg, name!)
+  if (!rec) fail(`no linked session ${name}`)
+  const gone = rec!.kind === 'project' ? reg.list().filter((r) => r.name === rec!.name || r.parent === rec!.name) : [rec!]
+  for (const r of gone) reg.remove(r.name)
+  deps.out(`Unlinked ${gone.map((r) => r.name).join(', ')}. The Discord channel and the Claude sessions are left as they are.`)
+}
+
+async function branch(p: Parsed, name: string | undefined, deps: CliDeps, reg: Registry): Promise<void> {
+  if (!name) fail('usage: claude-discord branch <name> [--session s] [--from-message id] [--task text]')
+  await branchSession(linkDeps(deps, reg), {
+    session: sessionKey(p, deps),
+    name: name!,
+    fromMessage: flag(p, 'from-message'),
+    task: flag(p, 'task'),
+  })
 }
 
 function inviteText(handle: string, url: string, session: string): string {
   return `${handle} is not in the server yet. Send them this single-use invite (expires in 7 days): ${url}\n  Once they have joined, run: claude-discord channel invite ${handle} --session ${session}`
 }
 
-async function channelCreate(p: Parsed, deps: CliDeps, reg: Registry): Promise<void> {
-  const rec = sessionFor(p, deps, reg)
-  if (rec.kind !== 'project') fail(`${rec.name} is a branch session; channels belong to project sessions`)
-  if (rec.channelId) fail(`${rec.name} already has a channel (${rec.channelId})`)
-  const config = needConfig(reg)
-  const api = deps.makeApi(token(deps))
-  const bot = await api.getBotUser()
-
-  const handles = p.flags.get('invite') ?? []
-  const resolved: { handle: string; id: string; username: string }[] = []
-  const unresolved: string[] = []
-  for (const h of handles) {
-    const m = await api.findMember(config.guildId, h)
-    if (m) resolved.push({ handle: h, id: m.id, username: m.username })
-    else unresolved.push(h)
-  }
-  const members = [...new Set(resolved.map((r) => r.id).filter((id) => id !== config.ownerId))]
-
-  const ch = await api.createPrivateChannel({
-    guildId: config.guildId,
-    name: flag(p, 'name') ?? rec.name,
-    botId: bot.id,
-    memberIds: [config.ownerId, ...members],
-    topic: `Claude Code session ${rec.name}`,
-  })
-  reg.update(rec.name, { channelId: ch.id, members })
-
-  await api.sendMessage(
-    ch.id,
-    `Claude is connected to this channel (session ${rec.name}). Write here to talk to it. To work on something separately, ask Claude to branch and it will start a thread with its own session. Type /status to see the model and mode.`,
-  )
-
-  deps.out(`Created #${ch.name} (${ch.id}) for session ${rec.name}.`)
-  deps.out(resolved.length ? `Members: ${resolved.map((r) => r.username).join(', ')}` : 'Members: only you')
-  for (const h of unresolved) {
-    const inv = await api.createInvite(ch.id)
-    deps.out(inviteText(h, inv.url, rec.name))
-  }
-}
-
 async function channelInvite(p: Parsed, handle: string | undefined, deps: CliDeps, reg: Registry): Promise<void> {
   if (!handle) fail('usage: claude-discord channel invite <handle>')
   const rec = projectFor(p, deps, reg)
-  if (!rec.channelId) fail(`${rec.name} has no channel yet; run claude-discord channel create`)
+  if (!rec.channelId) fail(`${rec.name} has no channel`)
   const config = needConfig(reg)
   const api = deps.makeApi(token(deps))
   const m = await api.findMember(config.guildId, handle!)
@@ -305,7 +333,7 @@ async function channelInvite(p: Parsed, handle: string | undefined, deps: CliDep
 async function channelRemove(p: Parsed, handle: string | undefined, deps: CliDeps, reg: Registry): Promise<void> {
   if (!handle) fail('usage: claude-discord channel remove <handle>')
   const rec = projectFor(p, deps, reg)
-  if (!rec.channelId) fail(`${rec.name} has no channel yet`)
+  if (!rec.channelId) fail(`${rec.name} has no channel`)
   const config = needConfig(reg)
   const api = deps.makeApi(token(deps))
   const m = await api.findMember(config.guildId, handle!)
@@ -318,75 +346,113 @@ async function channelRemove(p: Parsed, handle: string | undefined, deps: CliDep
 
 async function channelPause(p: Parsed, paused: boolean, deps: CliDeps, reg: Registry): Promise<void> {
   const rec = projectFor(p, deps, reg)
-  const changed = setProjectPaused(reg.list(), rec.name, paused)
-  for (const r of changed) reg.put(r)
+  for (const r of setProjectPaused(reg.list(), rec.name, paused)) reg.put(r)
   if (paused) deps.out(`${rec.name} and its branches are cut off from Discord.`)
-  else deps.out(`${rec.name} and its branches receive Discord messages again.`)
+  else deps.out(`${rec.name} and its branches are connected to Discord again.`)
 }
 
 async function set(p: Parsed, field: string | undefined, value: string | undefined, deps: CliDeps, reg: Registry): Promise<void> {
-  if (!field || !value) fail('usage: claude-discord set model|effort|mode <value> [--session name]')
-  const rec = sessionFor(p, deps, reg)
+  if (!field || !value) fail('usage: claude-discord set model|effort|mode <value> [--session s]')
+  const rec = recordFor(p, deps, reg)
   let patch: Partial<SessionRecord>
-  let label: string
   switch (field) {
     case 'model':
       patch = { model: value === 'default' ? undefined : value }
-      label = `model ${value}`
       break
     case 'effort':
       patch = { effort: value === 'default' ? undefined : parseEffort(value!) }
-      label = `effort ${value}`
       break
-    case 'mode': {
-      const mode = parseMode(value!)
-      patch = { permissionMode: mode }
-      label = `${describeMode(mode)} mode`
+    case 'mode':
+      patch = { permissionMode: parseMode(value!) }
       break
-    }
     default:
       return fail(`cannot set "${field}"; use model, effort or mode`)
   }
-  reg.update(rec.name, patch)
-  deps.out(`${rec.name}: set ${label}. Restarting the session.`)
-  await deps.sessions.restart(rec.name)
+  const next = reg.update(rec.name, patch)
+  const proc = findLive(deps.claudeHome, next.claudeSessionId, deps.isAlive)
+  const host = hostOf(proc)
+  const summary = `model ${next.model ?? 'default'}, effort ${next.effort ?? 'default'}, ${describeMode(next.permissionMode)} mode`
+  if (host === 'background' && proc?.jobId) {
+    deps.out(`${next.name}: ${summary}. Restarting the background session.`)
+    await deps.runner.restart({
+      jobId: proc.jobId,
+      sessionId: next.claudeSessionId,
+      cwd: proc.cwd ?? next.cwd,
+      name: proc.name ?? next.name,
+      model: next.model,
+      effort: next.effort,
+      mode: next.permissionMode,
+      prompt: '[claude-discord] The owner changed this session\'s settings. Reply with one short line confirming you are back.',
+    })
+  } else if (host === 'none') {
+    deps.out(`${next.name}: ${summary}. Used from the next Discord message.`)
+  } else {
+    deps.out(`${next.name}: ${summary}. Saved for turns the bridge runs; the session is open in ${HOST_LABEL[host]}, so switch it there as well.`)
+  }
 }
 
 async function list(deps: CliDeps, reg: Registry): Promise<void> {
   const records = reg.list()
   if (records.length === 0) {
-    deps.out('No sessions. Create one with: claude-discord start')
+    deps.out('No linked sessions. Link one with: claude-discord link')
     return
   }
-  const rows: string[][] = [['NAME', 'KIND', 'CHANNEL', 'PAUSED', 'MODEL/EFFORT/MODE', 'RUNNING']]
+  const rows: string[][] = [['NAME', 'KIND', 'CHANNEL', 'PAUSED', 'MODEL/EFFORT/MODE', 'RUNNING', 'SESSION ID']]
   for (const r of records) {
-    let running: string
-    try {
-      running = (await deps.sessions.isRunning(r.name)) ? 'yes' : 'no'
-    } catch {
-      running = 'unknown'
-    }
+    const host = hostOf(findLive(deps.claudeHome, r.claudeSessionId, deps.isAlive))
     rows.push([
       r.name,
       r.kind === 'thread' ? `thread of ${r.parent}` : 'project',
       (r.kind === 'thread' ? r.threadId : r.channelId) ?? '-',
       r.paused ? 'yes' : 'no',
       `${r.model ?? 'default'}/${r.effort ?? 'default'}/${r.permissionMode}`,
-      running,
+      host === 'none' ? 'no' : host,
+      r.claudeSessionId,
     ])
   }
-  const widths = rows[0].map((_, i) => Math.max(...rows.map((row) => row[i].length)))
-  for (const row of rows) deps.out(row.map((c, i) => c.padEnd(widths[i])).join('  ').trimEnd())
+  table(deps, rows)
 }
 
-export function realDeps(sessions: Sessions, home: string): CliDeps {
+function launchctl(args: string[]): { code: number; text: string } {
+  const r = Bun.spawnSync(['launchctl', ...args], { stdout: 'pipe', stderr: 'pipe' })
+  return { code: r.exitCode, text: (r.stderr.toString() || r.stdout.toString()).trim() }
+}
+
+async function bridgeInstall(deps: CliDeps): Promise<void> {
+  const script = resolve(import.meta.dir, '..', 'bin', 'claude-discord')
+  const env: Record<string, string> = { PATH: deps.env.PATH ?? '/usr/bin:/bin', HOME: homedir() }
+  if (deps.env.CLAUDE_DISCORD_HOME) env.CLAUDE_DISCORD_HOME = deps.env.CLAUDE_DISCORD_HOME
+  if (deps.env.CLAUDE_CONFIG_DIR) env.CLAUDE_CONFIG_DIR = deps.env.CLAUDE_CONFIG_DIR
+  const path = plistPath()
+  const log = logPath()
+  mkdirSync(join(log, '..'), { recursive: true })
+  mkdirSync(join(path, '..'), { recursive: true })
+  writeFileSync(path, plistText({ program: [process.execPath, script, 'bridge'], env, log, workingDirectory: homedir() }))
+  const uid = process.getuid?.() ?? 501
+  launchctl(['bootout', `gui/${uid}/${LABEL}`])
+  const r = launchctl(['bootstrap', `gui/${uid}`, path])
+  if (r.code !== 0) fail(`wrote ${path} but launchctl bootstrap failed: ${r.text}`)
+  deps.out(`Installed ${path}. The bridge runs now and at every login. Log: ${log}`)
+}
+
+async function bridgeUninstall(deps: CliDeps): Promise<void> {
+  const path = plistPath()
+  const uid = process.getuid?.() ?? 501
+  launchctl(['bootout', `gui/${uid}/${LABEL}`])
+  const existed = existsSync(path)
+  rmSync(path, { force: true })
+  deps.out(existed ? `Stopped the bridge and removed ${path}.` : 'The bridge was not installed.')
+}
+
+export function realDeps(home: string, claudeHome: string, runner: Runner, runBridge: (token: string) => Promise<void>): CliDeps {
   return {
     home,
+    claudeHome,
     env: process.env,
-    cwd: process.cwd(),
     out: (line) => process.stdout.write(line + '\n'),
     err: (line) => process.stderr.write(line + '\n'),
     makeApi: (t) => createDiscordApi(t),
-    sessions,
+    runner,
+    runBridge,
   }
 }

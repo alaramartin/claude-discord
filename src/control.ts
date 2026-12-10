@@ -1,4 +1,5 @@
 import { EFFORTS, type Effort, type PermissionMode, type SessionRecord, projectOf } from './registry'
+import { HOST_LABEL, type Host } from './inbox'
 
 /** Commands the server handles itself. None of them reach Claude. */
 export type ControlCommand =
@@ -72,14 +73,14 @@ export type ControlPlan = {
   pauseProject?: string
   /** Fields to write to a session record. An undefined value clears the field. */
   patch?: { name: string; set: Partial<Pick<SessionRecord, 'model' | 'effort' | 'permissionMode'>> }
-  /** Session to restart after the reply is posted. */
+  /** Background session to relaunch with the new settings after the reply is posted. */
   restart?: string
 }
 
 export const NOT_OWNER = 'Only the server owner can do that.'
 export const BYPASS_REFUSED = 'Bypass mode is only available from the owner\'s computer.'
 export const CUT_OFF_CONFIRMATION =
-  'Cut off. Claude will not see anything from this channel or its threads. Only the owner can turn it back on, from their own computer.'
+  'Cut off. Claude will not see anything from this channel or its threads, and nothing more from Claude will be posted here. Only the owner can turn it back on, from their own computer.'
 
 const MODE_LABEL: Record<PermissionMode, string> = {
   auto: 'auto',
@@ -92,11 +93,36 @@ export function describeMode(mode: PermissionMode): string {
   return MODE_LABEL[mode]
 }
 
-const RESTARTING = 'The session restarts with the same conversation; give it a few seconds.'
+/** What follows a saved settings change, by where the session runs. */
+function afterChange(host: Host): { note: string; restart: boolean } {
+  switch (host) {
+    case 'background':
+      return { note: 'Restarting the session with the same conversation; give it a few seconds.', restart: true }
+    case 'none':
+      return { note: 'It applies from the next message.', restart: false }
+    case 'desktop':
+    case 'terminal':
+      return {
+        note: `Saved. It applies whenever the bridge runs this session itself. Right now the session is open in ${HOST_LABEL[host]} on the owner's computer, so it has to be switched there too.`,
+        restart: false,
+      }
+  }
+}
 
-/** Decide what a control command does. `session` is the session that owns the chat it was sent in. */
-export function planControl(cmd: ControlCommand, ctx: { isOwner: boolean; session: SessionRecord }): ControlPlan {
-  const { isOwner, session } = ctx
+/**
+ * Decide what a control command does. `session` is the session that owns the chat it was sent in;
+ * `host` is where that session runs right now.
+ */
+export function planControl(cmd: ControlCommand, ctx: { isOwner: boolean; session: SessionRecord; host: Host }): ControlPlan {
+  const { isOwner, session, host } = ctx
+  const change = (set: NonNullable<ControlPlan['patch']>['set'], what: string): ControlPlan => {
+    const { note, restart } = afterChange(host)
+    return {
+      patch: { name: session.name, set },
+      reply: `${what} ${note}`,
+      ...(restart ? { restart: session.name } : {}),
+    }
+  }
   if (cmd.kind === 'cutoff' && !isOwner) return {}
   if (isOwnerOnly(cmd) && !isOwner) return { reply: NOT_OWNER }
 
@@ -109,6 +135,8 @@ export function planControl(cmd: ControlCommand, ctx: { isOwner: boolean; sessio
         `Model: ${session.model ?? 'default'}`,
         `Effort: ${session.effort ?? 'default'}`,
         `Permission mode: ${describeMode(session.permissionMode)}`,
+        `Paused: ${session.paused ? 'yes' : 'no'}`,
+        `Running: ${host === 'none' ? 'not running (each message runs one turn)' : `in ${HOST_LABEL[host]}`}`,
       ]
       return { reply: lines.join('\n') }
     }
@@ -122,36 +150,15 @@ export function planControl(cmd: ControlCommand, ctx: { isOwner: boolean; sessio
       return { reply: `Usage: /effort ${EFFORTS.join('|')}` }
     case 'mode':
       if (cmd.mode === session.permissionMode) return { reply: `Already in ${describeMode(cmd.mode)} mode.` }
-      return {
-        patch: { name: session.name, set: { permissionMode: cmd.mode } },
-        reply: `Switching ${session.name} from ${describeMode(session.permissionMode)} to ${describeMode(cmd.mode)} mode. ${RESTARTING}`,
-        restart: session.name,
-      }
+      return change(
+        { permissionMode: cmd.mode },
+        `Permission mode for ${session.name}: ${describeMode(session.permissionMode)} to ${describeMode(cmd.mode)}.`,
+      )
     case 'model':
       if (cmd.model === session.model) return { reply: `Already using ${cmd.model}.` }
-      return {
-        patch: { name: session.name, set: { model: cmd.model } },
-        reply: `Switching ${session.name} to model ${cmd.model}. ${RESTARTING}`,
-        restart: session.name,
-      }
+      return change({ model: cmd.model }, `Model for ${session.name}: ${cmd.model}.`)
     case 'effort':
       if (cmd.effort === session.effort) return { reply: `Effort is already ${cmd.effort}.` }
-      return {
-        patch: { name: session.name, set: { effort: cmd.effort } },
-        reply: `Switching ${session.name} to ${cmd.effort} effort. ${RESTARTING}`,
-        restart: session.name,
-      }
+      return change({ effort: cmd.effort }, `Effort for ${session.name}: ${cmd.effort}.`)
   }
-}
-
-/**
- * Reply to a permission prompt: "yes abcde" / "no abcde" (y/n accepted).
- * Request ids are 5 lowercase letters a-z without 'l'.
- */
-const PERMISSION_REPLY_RE = /^\s*(y|yes|n|no)\s+([a-km-z]{5})\s*$/i
-
-export function parsePermissionReply(content: string): { requestId: string; behavior: 'allow' | 'deny' } | null {
-  const m = PERMISSION_REPLY_RE.exec(content)
-  if (!m) return null
-  return { requestId: m[2].toLowerCase(), behavior: m[1].toLowerCase().startsWith('y') ? 'allow' : 'deny' }
 }

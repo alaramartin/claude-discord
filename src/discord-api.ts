@@ -27,6 +27,10 @@ export type DiscordApi = {
   deleteChannel(channelId: string): Promise<void>
   /** Post a plain message. Mentions in the text do not ping anyone. */
   sendMessage(channelId: string, text: string): Promise<{ id: string }>
+  /** Public thread in a text channel, started from a message when `fromMessageId` is given. */
+  createThread(channelId: string, name: string, fromMessageId?: string): Promise<{ id: string; name: string }>
+  /** Display name of a user: global name, else username. */
+  getUserName(userId: string): Promise<string>
 }
 
 export class DiscordApiError extends Error {
@@ -214,6 +218,26 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
         needs: 'Send Messages',
       })
       return { id: msg.id }
+    },
+
+    async createThread(channelId, name, fromMessageId) {
+      const title = name.trim().slice(0, 100) || 'branch'
+      const needs = 'Create Public Threads'
+      const th = fromMessageId
+        ? await request<{ id: string; name: string }>('POST', `/channels/${channelId}/messages/${fromMessageId}/threads`, {
+            body: { name: title, auto_archive_duration: 10080 },
+            needs,
+          })
+        : await request<{ id: string; name: string }>('POST', `/channels/${channelId}/threads`, {
+            body: { name: title, type: 11, auto_archive_duration: 10080 },
+            needs,
+          })
+      return { id: th.id, name: th.name }
+    },
+
+    async getUserName(userId) {
+      const u = await request<{ username: string; global_name?: string | null }>('GET', `/users/${userId}`, { needs: 'none' })
+      return u.global_name || u.username
     },
   }
 }

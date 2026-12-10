@@ -1,0 +1,139 @@
+import { beforeEach, describe, expect, test } from 'bun:test'
+import { join } from 'path'
+import { branchSession, formatWhen, historyMessages, linkSession, type LinkDeps } from './link'
+import { openRegistry, type Registry } from './registry'
+import { readEntries } from './transcript'
+import { fakeApi, fakeClaudeHome, fakeRunner, record, tempDir } from './testing'
+
+const config = { guildId: '200000000000000002', ownerId: 'OWNER' }
+const SID = '99999999-8888-4777-8666-555555555555'
+const desktop = readEntries(join(import.meta.dir, 'fixtures', 'desktop.jsonl'))
+
+let reg: Registry
+let home: ReturnType<typeof fakeClaudeHome>
+beforeEach(() => {
+  reg = openRegistry(join(tempDir('cd-link-'), 'home'))
+  reg.writeConfig(config)
+  home = fakeClaudeHome()
+  home.write(SID, desktop)
+})
+
+function deps(members: { id: string; username: string; displayName: string }[] = []) {
+  const { api, calls } = fakeApi(members)
+  const { runner, calls: runs } = fakeRunner()
+  const injected: { sock: string; text: string }[] = []
+  const out: string[] = []
+  const d: LinkDeps = {
+    registry: reg,
+    claudeHome: home.root,
+    api,
+    runner,
+    out: (l) => out.push(l),
+    inject: async (sock, text) => {
+      injected.push({ sock, text })
+      return 'id'
+    },
+    isAlive: () => true,
+    timeZone: 'UTC',
+    postDelayMs: 0,
+    now: () => new Date('2026-12-10T00:00:00Z'),
+  }
+  return { d, calls, runs, injected, out }
+}
+
+describe('link', () => {
+  test('creates the channel, posts history oldest first, sets the cursor, primes the live session', async () => {
+    home.live({ pid: 7, sessionId: SID, cwd: '/work/site', name: 'Launch plan', entrypoint: 'claude-desktop', messagingSocketPath: '/tmp/s.sock' })
+    const t = deps([{ id: 'U1', username: 'ana', displayName: 'Ana' }])
+    const rec = await linkSession(t.d, { config, sessionId: SID, invites: ['ana', 'bob'] })
+
+    expect(rec).toMatchObject({ name: 'launch-plan', kind: 'project', cwd: '/work/site', claudeSessionId: SID, channelId: 'CH1', members: ['U1'] })
+    expect(reg.get('launch-plan')).toEqual(rec)
+    expect(reg.getCursor('launch-plan')).toBe('d-13')
+    expect((t.calls.find((c) => c.fn === 'createPrivateChannel')!.args[0] as any).memberIds).toEqual(['OWNER', 'U1'])
+
+    const sent = t.calls.filter((c) => c.fn === 'sendMessage').map((c) => c.args[1] as string)
+    expect(sent[0]).toContain('conversation so far')
+    expect(sent.slice(1, -1)).toEqual([
+      '**Alara · 9 Dec 2026 at 10:00**\nCan you draft the launch post?',
+      '**Claude · 9 Dec 2026 at 10:00**\nHere is a first draft.',
+      '**Alara · 9 Dec 2026 at 10:01**\nShorter please, and check the README.',
+      '**Claude · 9 Dec 2026 at 10:01**\nShorter draft:\n\nWe launch Friday.',
+      '**Claude · 9 Dec 2026 at 10:02**\nConnected to #site.',
+    ])
+    expect(sent.at(-1)).toContain('/status')
+
+    expect(t.injected.length).toBe(1)
+    expect(t.injected[0].sock).toBe('/tmp/s.sock')
+    expect(t.injected[0].text).toStartWith('[claude-discord] This session is now linked to the Discord channel #launch-plan.')
+    expect(t.injected[0].text).toContain('claude-discord branch')
+    expect(t.runs).toEqual([])
+    expect(t.out.join('\n')).toContain('https://discord.gg/inv')
+  })
+
+  test('a session with no live process gets the primer as a headless turn; --history limits', async () => {
+    const t = deps()
+    const rec = await linkSession(t.d, { config, sessionId: SID, name: 'Site', historyLimit: 2 })
+    expect(rec.name).toBe('site')
+    expect(rec.cwd).toBe('/work/site')
+    const sent = t.calls.filter((c) => c.fn === 'sendMessage').map((c) => c.args[1] as string)
+    expect(sent.length).toBe(4)
+    expect(t.runs.map((r) => r.fn)).toEqual(['headless'])
+    expect((t.runs[0].opts as any).prompt).toStartWith('[claude-discord]')
+    expect((t.runs[0].opts as any).sessionId).toBe(SID)
+  })
+
+  test('refuses an already linked session and an unknown one', async () => {
+    const t = deps()
+    await linkSession(t.d, { config, sessionId: SID })
+    await expect(linkSession(t.d, { config, sessionId: SID })).rejects.toThrow('already linked')
+    await expect(linkSession(t.d, { config, sessionId: '00000000-0000-4000-8000-000000000000' })).rejects.toThrow('no transcript')
+  })
+
+  test('history messages stay under 2000 characters with the header', () => {
+    const long = 'word '.repeat(900)
+    const msgs = historyMessages([{ uuid: 'x', kind: 'reply', text: long, ts: '2026-12-09T10:00:00Z' }], 'Alara', 'UTC')
+    expect(msgs.length).toBe(3)
+    expect(msgs[0]).toStartWith('**Claude · 9 Dec 2026 at 10:00**\n')
+    expect(msgs.every((m) => m.length <= 2000)).toBe(true)
+    expect(formatWhen('nonsense')).toBe('')
+  })
+})
+
+describe('branch', () => {
+  beforeEach(() => {
+    reg.put(record('site', { claudeSessionId: SID, cwd: '/work/site', channelId: 'CH1', model: 'haiku', effort: 'low', permissionMode: 'acceptEdits' }))
+  })
+
+  test('thread, fork in a worktree, record with the fork id', async () => {
+    const t = deps()
+    const rec = await branchSession(t.d, { session: SID, name: 'Fix Login', fromMessage: 'M9', task: 'fix the login form' })
+    expect(t.calls.find((c) => c.fn === 'createThread')!.args).toEqual(['CH1', 'Fix Login', 'M9'])
+    const fork = t.runs.find((r) => r.fn === 'fork')!.opts as any
+    expect(fork).toMatchObject({ parentSessionId: SID, cwd: '/work/site', name: 'site--fix-login', worktree: 'fix-login', model: 'haiku', effort: 'low', mode: 'acceptEdits' })
+    expect(fork.prompt).toStartWith('[claude-discord] You are a branch of the session "site"')
+    expect(fork.prompt).toContain('/work/site/.claude/worktrees/fix-login')
+    expect(fork.prompt).toContain('worktree-fix-login')
+    expect(fork.prompt).toContain('fix the login form')
+    expect(rec).toMatchObject({ name: 'site--fix-login', kind: 'thread', parent: 'site', claudeSessionId: 'fork-sid', channelId: 'CH1', threadId: 'TH1', model: 'haiku' })
+    expect(reg.getCursor('site--fix-login')).toBeNull()
+  })
+
+  test('from a thread session, branches off its project; refuses when paused', async () => {
+    const t = deps()
+    reg.put(record('site--a', { kind: 'thread', parent: 'site', claudeSessionId: 'thread-sid', channelId: 'CH1', threadId: 'T0' }))
+    const rec = await branchSession(t.d, { session: 'thread-sid', name: 'b' })
+    expect(rec.parent).toBe('site')
+    reg.update('site', { paused: true })
+    await expect(branchSession(t.d, { session: 'site', name: 'c' })).rejects.toThrow('cut off')
+  })
+
+  test('plain fork when the folder is not a git repo', async () => {
+    const t = deps()
+    t.d.runner.gitRoot = async () => null
+    await branchSession(t.d, { session: 'site', name: 'x' })
+    const fork = t.runs.find((r) => r.fn === 'fork')!.opts as any
+    expect(fork.worktree).toBeUndefined()
+    expect(fork.prompt).toContain('not a git repository')
+  })
+})

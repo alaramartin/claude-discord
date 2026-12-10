@@ -10,6 +10,7 @@ import {
   openRegistry,
   setProjectPaused,
   slugify,
+  threadName,
   uniqueName,
   type SessionRecord,
 } from './registry'
@@ -24,6 +25,7 @@ const rec = (name: string, extra: Partial<SessionRecord> = {}): SessionRecord =>
   name,
   kind: 'project',
   cwd: '/p',
+  claudeSessionId: 'sid',
   members: [],
   paused: false,
   permissionMode: 'auto',
@@ -73,10 +75,29 @@ describe('registry files', () => {
     expect(reg.list().map((r) => r.name)).toEqual(['alpha'])
   })
 
+  test('cursor files and remove', () => {
+    const reg = openRegistry(home)
+    reg.put(rec('alpha'))
+    expect(reg.getCursor('alpha')).toBeNull()
+    reg.setCursor('alpha', 'u-1')
+    expect(openRegistry(home).getCursor('alpha')).toBe('u-1')
+    expect(statSync(join(home, 'cursors', 'alpha')).mode & 0o777).toBe(0o600)
+    reg.remove('alpha')
+    expect(reg.get('alpha')).toBeNull()
+    expect(reg.getCursor('alpha')).toBeNull()
+  })
+
+  test('records without a Claude session id are ignored', () => {
+    const dir = join(home, 'sessions')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'y.json'), JSON.stringify({ name: 'y', kind: 'project', cwd: '/y' }))
+    expect(openRegistry(home).list()).toEqual([])
+  })
+
   test('list normalizes missing fields', () => {
     const dir = join(home, 'sessions')
     mkdirSync(dir, { recursive: true })
-    writeFileSync(join(dir, 'x.json'), JSON.stringify({ name: 'x', kind: 'project', cwd: '/x' }))
+    writeFileSync(join(dir, 'x.json'), JSON.stringify({ name: 'x', kind: 'project', cwd: '/x', claudeSessionId: 's' }))
     const [r] = openRegistry(home).list()
     expect(r.members).toEqual([])
     expect(r.paused).toBe(false)
@@ -146,12 +167,15 @@ describe('pure helpers', () => {
 
   test('newThreadRecord inherits from the parent', () => {
     const parent = rec('alpha', { cwd: '/code/alpha', channelId: 'C1', model: 'opus', effort: 'high', permissionMode: 'plan', members: ['M'] })
-    const t = newThreadRecord(parent, 'Fix Login', 'T1', ['alpha'], new Date('2026-02-02T00:00:00Z'))
+    const name = threadName(parent, 'Fix Login', ['alpha'])
+    expect(name).toBe('alpha--fix-login')
+    const t = newThreadRecord(parent, { name, threadId: 'T1', claudeSessionId: 'FORK', cwd: '/code/alpha/.claude/worktrees/fix-login' }, new Date('2026-02-02T00:00:00Z'))
     expect(t).toEqual({
       name: 'alpha--fix-login',
       kind: 'thread',
       parent: 'alpha',
-      cwd: '/code/alpha',
+      cwd: '/code/alpha/.claude/worktrees/fix-login',
+      claudeSessionId: 'FORK',
       channelId: 'C1',
       threadId: 'T1',
       members: [],
@@ -161,6 +185,6 @@ describe('pure helpers', () => {
       permissionMode: 'plan',
       createdAt: '2026-02-02T00:00:00.000Z',
     })
-    expect(newThreadRecord(parent, 'fix login', 'T2', ['alpha--fix-login']).name).toBe('alpha--fix-login-2')
+    expect(threadName(parent, 'fix login', ['alpha--fix-login'])).toBe('alpha--fix-login-2')
   })
 })

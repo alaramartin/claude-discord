@@ -2,7 +2,6 @@ import { describe, expect, test } from 'bun:test'
 import {
   parseControl,
   planControl,
-  parsePermissionReply,
   NOT_OWNER,
   BYPASS_REFUSED,
   CUT_OFF_CONFIRMATION,
@@ -14,6 +13,7 @@ const session: SessionRecord = {
   name: 'alpha',
   kind: 'project',
   cwd: '/p/alpha',
+  claudeSessionId: 'sid-alpha',
   channelId: 'C1',
   members: ['M1'],
   paused: false,
@@ -61,14 +61,27 @@ describe('parseControl', () => {
 })
 
 describe('planControl', () => {
-  const owner = { isOwner: true, session }
-  const member = { isOwner: false, session }
+  const owner = { isOwner: true, session, host: 'none' as const }
+  const member = { isOwner: false, session, host: 'none' as const }
 
-  test('mode for owner patches, replies and restarts', () => {
-    const plan = planControl({ kind: 'mode', mode: 'plan' }, owner)
-    expect(plan.patch).toEqual({ name: 'alpha', set: { permissionMode: 'plan' } })
-    expect(plan.restart).toBe('alpha')
-    expect(plan.reply).toContain('plan')
+  test('mode for owner: outcome depends on where the session runs', () => {
+    const bg = planControl({ kind: 'mode', mode: 'plan' }, { ...owner, host: 'background' })
+    expect(bg.patch).toEqual({ name: 'alpha', set: { permissionMode: 'plan' } })
+    expect(bg.restart).toBe('alpha')
+    expect(bg.reply).toContain('Restarting')
+
+    const none = planControl({ kind: 'mode', mode: 'plan' }, owner)
+    expect(none.patch).toEqual({ name: 'alpha', set: { permissionMode: 'plan' } })
+    expect(none.restart).toBeUndefined()
+    expect(none.reply).toContain('next message')
+
+    for (const host of ['desktop', 'terminal'] as const) {
+      const p = planControl({ kind: 'mode', mode: 'plan' }, { ...owner, host })
+      expect(p.patch).toEqual({ name: 'alpha', set: { permissionMode: 'plan' } })
+      expect(p.restart).toBeUndefined()
+      expect(p.reply).toContain('switched there')
+      expect(p.reply).toContain(host === 'desktop' ? 'desktop app' : 'terminal')
+    }
   })
 
   test('mode to the current mode does nothing but reply', () => {
@@ -79,18 +92,18 @@ describe('planControl', () => {
   })
 
   test('model and effort for owner', () => {
-    expect(planControl({ kind: 'model', model: 'opus' }, owner)).toMatchObject({
+    expect(planControl({ kind: 'model', model: 'opus' }, { ...owner, host: 'background' })).toMatchObject({
       patch: { name: 'alpha', set: { model: 'opus' } },
       restart: 'alpha',
     })
-    expect(planControl({ kind: 'effort', effort: 'max' }, owner)).toMatchObject({
+    expect(planControl({ kind: 'effort', effort: 'max' }, { ...owner, host: 'background' })).toMatchObject({
       patch: { name: 'alpha', set: { effort: 'max' } },
       restart: 'alpha',
     })
   })
 
   test('commands in a thread apply to the thread session', () => {
-    const plan = planControl({ kind: 'model', model: 'opus' }, { isOwner: true, session: threadSession })
+    const plan = planControl({ kind: 'model', model: 'opus' }, { isOwner: true, session: threadSession, host: 'background' })
     expect(plan.patch?.name).toBe('alpha--fix')
     expect(plan.restart).toBe('alpha--fix')
   })
@@ -120,13 +133,17 @@ describe('planControl', () => {
       expect(reply).toContain('medium')
       expect(reply).toContain('auto')
     }
-    const t = planControl({ kind: 'status' }, { isOwner: false, session: threadSession }).reply!
+    const t = planControl({ kind: 'status' }, { isOwner: false, session: threadSession, host: 'background' }).reply!
     expect(t).toContain('branch of alpha')
+    expect(t).toContain('Running: in the background')
+    expect(planControl({ kind: 'status' }, { ...member, host: 'desktop' }).reply).toContain('Running: in the Claude desktop app')
+    expect(planControl({ kind: 'status' }, member).reply).toContain('Running: not running')
+    expect(planControl({ kind: 'status' }, member).reply).toContain('Paused: no')
   })
 
   test('status shows defaults', () => {
     const bare: SessionRecord = { ...session, model: undefined, effort: undefined, permissionMode: 'manual' }
-    const reply = planControl({ kind: 'status' }, { isOwner: true, session: bare }).reply!
+    const reply = planControl({ kind: 'status' }, { isOwner: true, session: bare, host: 'none' }).reply!
     expect(reply).toContain('Model: default')
     expect(reply).toContain('Effort: default')
     expect(reply).toContain('ask before acting')
@@ -134,24 +151,11 @@ describe('planControl', () => {
 
   test('cut-off from owner pauses the project, also from a thread', () => {
     expect(planControl({ kind: 'cutoff' }, owner)).toEqual({ pauseProject: 'alpha', reply: CUT_OFF_CONFIRMATION })
-    expect(planControl({ kind: 'cutoff' }, { isOwner: true, session: threadSession }).pauseProject).toBe('alpha')
+    expect(planControl({ kind: 'cutoff' }, { isOwner: true, session: threadSession, host: 'none' }).pauseProject).toBe('alpha')
     expect(CUT_OFF_CONFIRMATION).toContain('own computer')
   })
 
   test('cut-off from a non-owner does nothing at all', () => {
     expect(planControl({ kind: 'cutoff' }, member)).toEqual({})
-  })
-})
-
-describe('parsePermissionReply', () => {
-  test('accepts yes/no with id', () => {
-    expect(parsePermissionReply('yes abcde')).toEqual({ requestId: 'abcde', behavior: 'allow' })
-    expect(parsePermissionReply('Y ABCDE')).toEqual({ requestId: 'abcde', behavior: 'allow' })
-    expect(parsePermissionReply(' no  qwert ')).toEqual({ requestId: 'qwert', behavior: 'deny' })
-  })
-  test('rejects chatter and ids with l', () => {
-    expect(parsePermissionReply('yes')).toBeNull()
-    expect(parsePermissionReply('yes abcde please')).toBeNull()
-    expect(parsePermissionReply('yes hello')).toBeNull()
   })
 })

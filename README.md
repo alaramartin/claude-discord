@@ -1,0 +1,72 @@
+# claude-discord
+
+claude-discord connects Claude Code sessions on your Mac to private channels on your own Discord server. Each linked session gets a channel. You keep using the session from the Claude desktop app or your terminal as usual, and the people you add to the channel can read along and talk to Claude there. Anything you type on your computer and every reply Claude finishes with shows up in the channel, and messages from the channel go into the same session.
+
+A thread in a channel can be a branch: a separate Claude session forked from the channel's session, working in its own git worktree, that answers in that thread.
+
+It runs on macOS with Bun and the Claude Code CLI.
+
+## How it works
+
+One process, the bridge, stays connected to Discord with your bot's token. For every linked session it:
+
+- watches the session's transcript in `~/.claude/projects` and posts your typed prompts and Claude's turn-ending replies to the channel
+- takes messages from the channel and hands them to the session. If the session is running (in the desktop app, a terminal or the background), the message goes into its inbox socket and is picked up as soon as Claude is free. If nothing is running, the bridge runs one turn with `claude -p --resume`, which adds to the same conversation.
+
+Messages arrive in the session looking like `[Discord #channel · Ana (member)] can you check the tests?`, so Claude knows who is asking. Nothing that came from Discord is posted back.
+
+State lives in `~/.claude/channels/claude-discord/` (set `CLAUDE_DISCORD_HOME` to move it): the bot token in `.env`, your server and user ids in `config.json`, one file per linked session in `sessions/`, and the position reached in each transcript in `cursors/`.
+
+## Install
+
+```sh
+git clone <this repo> ~/Projects/claude-discord
+cd ~/Projects/claude-discord
+bun install
+ln -s "$PWD/bin/claude-discord" /usr/local/bin/claude-discord   # or anywhere on your PATH
+```
+
+Then follow [docs/discord-setup.md](docs/discord-setup.md) to make the bot and the server, run `claude-discord setup`, start the bridge and link your first session.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `setup --guild <server id> --owner <your user id>` | Checks the token and that the bot is in the server, then saves both ids. |
+| `sessions` | Lists Claude sessions you can link: running ones and recent transcripts, with id, where they run, title and folder. |
+| `link [--session <id>] [--name n] [--channel-name n] [--invite handle]... [--history n]` | Creates a private channel for a session, posts its conversation so far (or the last n messages), and tells the session about the channel. Inside a session, `--session` defaults to that session, so you can ask Claude "create a Discord channel for this". Handles that are not in the server yet get a single-use invite link. |
+| `unlink <name>` | Stops mirroring a session and its branches. The channel and the sessions stay. |
+| `branch <name> [--session s] [--from-message id] [--task text]` | Starts a thread in the project channel and a forked background session that answers there, in a git worktree when the folder is a repository. Claude runs this when someone asks for a branch. |
+| `channel invite <handle>` / `channel remove <handle>` | Adds or removes a person. |
+| `channel off` / `channel on` | Cuts a project and its branches off from Discord, or connects them again. |
+| `set model\|effort\|mode <value> [--session s]` | Changes the settings the bridge uses. A background session is restarted with them right away. |
+| `list` | Linked sessions with channel, paused state, settings and where they run. |
+| `bridge` | Runs the bridge in the foreground, logging to stdout. |
+| `bridge install` / `bridge uninstall` | Runs the bridge at login with a LaunchAgent, logging to `~/Library/Logs/claude-discord/bridge.log`. |
+
+`--session` takes a linked session's name or a Claude session id. Run `claude-discord help` for the short version.
+
+## From Discord
+
+Anyone in a channel (you and the people you added) can talk to Claude there. A few messages are handled by the bridge and never reach Claude. They start with `/` or `!`:
+
+| Message | Who | Effect |
+| --- | --- | --- |
+| `/status` | anyone in the channel | Session name, model, effort, permission mode, whether it is paused, and where it runs. |
+| `/mode auto\|edits\|ask\|plan` | owner | Changes the permission mode. `bypass` is always refused. |
+| `/model <name>` | owner | Changes the model. |
+| `/effort low\|medium\|high\|xhigh\|max` | owner | Changes the effort level. |
+| `cut off from claude` | owner | Cuts the project and all its branches off: nothing is delivered and nothing more is posted. Only `claude-discord channel on` on your computer turns it back on. |
+
+Settings changes apply at once to a background session (it restarts with the same conversation) and to sessions with nothing running (the next turn uses them). A session open in the desktop app or a terminal keeps its current settings until you switch them there.
+
+To ask for a branch, just ask Claude in the channel to branch off; it runs `claude-discord branch`.
+
+## Limits
+
+- The inbox socket the bridge writes to is an internal Claude Code interface, not a public API. A Claude Code update can change or remove it.
+- A session waiting for a permission approval on your computer does not read Discord. The bridge tells the channel once and delivers the message after you answer.
+- Model, effort and permission mode cannot be changed from Discord while the session is open in the desktop app or a terminal.
+- Members' requests run on your Claude account and usage, with the session's own permissions, in your folders. Add only people you would let type into that session.
+- Only text replies that end a turn are posted. Tool calls, their output and Claude's thinking stay on your computer.
+- If you `/clear` a session, Claude Code starts a new session id and the link stays on the old one. Link the new session again.
