@@ -9,16 +9,19 @@ In Discord, click the **+** at the bottom of the server list, choose **Create My
 ## 2. Create the application and the bot
 
 1. Go to https://discord.com/developers/applications and click **New Application**. Name it (the name is what people see as the bot), accept the terms and create it.
-2. Open **Bot** in the left menu.
-3. Click **Reset Token**, confirm, and copy the token. You only see it once. Keep it for step 7.
-4. Turn off **Public Bot**, so only you can add it to servers.
-5. Under **Privileged Gateway Intents**, turn on **Message Content Intent**. Without it the bot sees messages with no text.
-6. Leave **Server Members Intent** off. Turn it on only if `claude-discord channel invite <handle>` later fails with a permissions error when looking people up.
-7. Click **Save Changes**.
+2. Open **Installation** in the left menu. Set **Install Link** to **None** and click **Save Changes**. Discord refuses to make the bot private while a default install link is set.
+3. Open **Bot** in the left menu.
+4. Click **Reset Token**, confirm, and copy the token. You only see it once. Keep it for step 7.
+5. Turn off **Public Bot**, so only you can add it to servers.
+6. Under **Privileged Gateway Intents**, turn on **Message Content Intent**. Without it the bot sees messages with no text.
+7. Leave **Server Members Intent** off. Turn it on only if `claude-discord channel invite <handle>` later fails with a permissions error when looking people up.
+8. Click **Save Changes**.
+
+If you turned off Public Bot first and saving failed with "Private application cannot have a default authorization link", the Installation tab stays locked while the Bot page has unsaved changes. Click **Reset** on the unsaved-changes bar (or switch Public Bot back on), then do step 2 and come back.
 
 ## 3. Invite the bot to your server
 
-1. Open **OAuth2**, then **URL Generator**.
+1. Open **OAuth2**, then **URL Generator**. The bot is added with the URL it generates, so the Installation tab's link (set to None above) is unused.
 2. Under **Scopes**, tick **bot**.
 3. Under **Bot Permissions**, tick exactly these:
    - View Channels
