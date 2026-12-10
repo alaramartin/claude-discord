@@ -13,13 +13,21 @@ export const DISCORD_PREFIX = '[Discord '
 /** Prefix on primers and other text claude-discord sends that nobody on Discord needs to see. */
 export const TOOL_PREFIX = '[claude-discord]'
 
-/** Transcript path for a session id, or null. The project folder is not always the cwd slug, so search them all. */
+/**
+ * Transcript path for a session id, or null. The project folder is not always the cwd slug, and a session
+ * that changed folder can have a file in each, so search them all and take the most recently written.
+ */
 export function findTranscript(home: string, sessionId: string): string | null {
   if (!/^[0-9a-f-]{8,64}$/i.test(sessionId)) return null
   const dir = join(home, 'projects')
   if (!existsSync(dir)) return null
-  for (const rel of new Glob(`*/${sessionId}.jsonl`).scanSync({ cwd: dir, onlyFiles: true })) return join(dir, rel)
-  return null
+  let best: { path: string; mtime: number } | null = null
+  for (const rel of new Glob(`*/${sessionId}.jsonl`).scanSync({ cwd: dir, onlyFiles: true })) {
+    const path = join(dir, rel)
+    const mtime = statSync(path).mtimeMs
+    if (!best || mtime > best.mtime) best = { path, mtime }
+  }
+  return best?.path ?? null
 }
 
 export type Entry = Record<string, any>
@@ -59,15 +67,56 @@ export function promptText(e: Entry): string | null {
 }
 
 /**
- * Decide what an entry means for Discord. Only typed prompts and turn-ending assistant text count.
- * Peer messages, tool results, task notifications, meta entries, headless turns (no origin) and
- * anything starting with the Discord or claude-discord prefix are never posted.
+ * A message the owner typed while Claude was working. The transcript records it as an attachment entry
+ * (attachment.type "queued_command") instead of a user entry; peer and task-notification ones carry another origin.
+ */
+function queuedPromptText(e: Entry): string | null {
+  const a = e.attachment
+  if (e.type !== 'attachment' || a?.type !== 'queued_command' || e.isMeta || a.isMeta) return null
+  if (a.origin?.kind !== 'human' || (a.commandMode !== undefined && a.commandMode !== 'prompt')) return null
+  const raw = contentText(a.prompt)
+  if (raw === null) return null
+  return stripReminders(raw) || null
+}
+
+/** Marks an answer slot the owner skipped by sending a message instead; that message is its own entry. */
+const UNANSWERED = '[User did not answer'
+
+/**
+ * The owner's answers to an AskUserQuestion dialog, one "header: answer" line each. They sit in the
+ * tool result's toolUseResult as `answers` (question text to a string or a list of strings).
+ */
+function answersText(e: Entry): string | null {
+  if (e.type !== 'user' || e.origin) return null
+  const answers = e.toolUseResult?.answers
+  if (!answers || typeof answers !== 'object' || Array.isArray(answers)) return null
+  const blocks = e.message?.content
+  if (Array.isArray(blocks) && blocks.some((b: any) => b?.is_error)) return null
+  const headers = new Map<string, string>()
+  const questions = e.toolUseResult.questions
+  if (Array.isArray(questions)) {
+    for (const q of questions) if (typeof q?.question === 'string' && typeof q.header === 'string') headers.set(q.question, q.header)
+  }
+  const lines: string[] = []
+  for (const [question, value] of Object.entries(answers)) {
+    const answer = (Array.isArray(value) ? value.join(', ') : typeof value === 'string' ? value : '').trim()
+    if (!answer || answer.startsWith(UNANSWERED)) continue
+    lines.push(`${headers.get(question) ?? question}: ${answer}`)
+  }
+  return lines.length ? lines.join('\n') : null
+}
+
+/**
+ * Decide what an entry means for Discord. Only what the owner typed (prompts, messages sent mid-turn,
+ * dialog answers) and turn-ending assistant text count. Peer messages, subagent hand-backs, tool results,
+ * task notifications, meta entries, headless turns (no origin) and anything starting with the Discord or
+ * claude-discord prefix are never posted.
  */
 export function classify(e: Entry): Item | null {
   if (typeof e?.uuid !== 'string') return null
   const ts = typeof e.timestamp === 'string' ? e.timestamp : ''
-  if (e.type === 'user') {
-    const text = promptText(e)
+  if (e.type === 'user' || e.type === 'attachment') {
+    const text = e.type === 'attachment' ? queuedPromptText(e) : (promptText(e) ?? answersText(e))
     if (!text || text.startsWith(DISCORD_PREFIX) || text.startsWith(TOOL_PREFIX)) return null
     return { uuid: e.uuid, kind: 'prompt', text, ts }
   }
@@ -100,7 +149,11 @@ export function readEntries(path: string): Entry[] {
   return parseLines(readFileSync(path, 'utf8'))
 }
 
-/** Items in a transcript, oldest first, deduped by uuid. With `until`, stop after that uuid. */
+/**
+ * Items in a transcript, oldest first, deduped by uuid. With `until`, stop after that uuid.
+ * File order is the order Claude processed entries: a message typed while a question dialog was open
+ * is written before the dialog's answer. Items are ordered by when they happened.
+ */
 export function history(entries: Entry[], until?: string | null): Item[] {
   const seen = new Set<string>()
   const out: Item[] = []
@@ -112,6 +165,7 @@ export function history(entries: Entry[], until?: string | null): Item[] {
     }
     if (until && e.uuid === until) break
   }
+  if (out.every((i) => i.ts)) out.sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts))
   return out
 }
 

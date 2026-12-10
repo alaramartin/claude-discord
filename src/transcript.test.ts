@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { appendFileSync, writeFileSync } from 'fs'
+import { appendFileSync, mkdirSync, utimesSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import {
   classify,
@@ -64,7 +64,31 @@ describe('classify desktop shapes', () => {
       ['prompt', 'Shorter please, and check the README.'],
       ['reply', 'Shorter draft:\n\nWe launch Friday.'],
       ['reply', 'Connected to #site.'],
+      ['prompt', 'Typed while working.'],
+      ['prompt', 'Option: A\nExtras: X, Y'],
+      ['reply', 'Got both answers.'],
     ])
+  })
+
+  test('a message typed mid-turn is an attachment entry with a human origin', () => {
+    const typed = desktop.find((e) => e.uuid === 'd-15')!
+    expect(typed.type).toBe('attachment')
+    expect(classify(typed)).toEqual({ uuid: 'd-15', kind: 'prompt', text: 'Typed while working.', ts: '2026-12-09T10:03:20.000Z' })
+  })
+
+  test('queued peer messages, task notifications, other attachments and peer user entries are not items', () => {
+    for (const u of ['d-16', 'd-17', 'd-18', 'd-19']) expect(classify(desktop.find((e) => e.uuid === u)!)).toBeNull()
+  })
+
+  test('question dialog answers: chosen options and typed text, not skipped slots or errors', () => {
+    expect(classify(desktop.find((e) => e.uuid === 'd-14')!)?.text).toBe('Option: A\nExtras: X, Y')
+    expect(classify(desktop.find((e) => e.uuid === 'd-20')!)).toBeNull()
+    expect(classify(desktop.find((e) => e.uuid === 'd-21')!)).toBeNull()
+  })
+
+  test('history is ordered by time even when the file is not', () => {
+    const ids = history(desktop).map((i) => i.uuid)
+    expect(ids.indexOf('d-15')).toBeLessThan(ids.indexOf('d-14'))
   })
 
   test('history stops at a uuid', () => {
@@ -81,7 +105,7 @@ describe('classify desktop shapes', () => {
   })
 
   test('lastUuid', () => {
-    expect(lastUuid(desktop)).toBe('d-13')
+    expect(lastUuid(desktop)).toBe('d-22')
   })
 })
 
@@ -158,5 +182,10 @@ test('findTranscript searches every project folder; readTail parses the end', ()
   expect(findTranscript(home.root, sid)).toBe(home.transcript(sid))
   expect(findTranscript(home.root, '00000000-0000-4000-8000-000000000000')).toBeNull()
   expect(findTranscript(home.root, '../etc')).toBeNull()
+  const other = join(home.root, 'projects', '-other-folder')
+  mkdirSync(other, { recursive: true })
+  writeFileSync(join(other, `${sid}.jsonl`), '')
+  utimesSync(home.transcript(sid), new Date(1000), new Date(1000))
+  expect(findTranscript(home.root, sid)).toBe(join(other, `${sid}.jsonl`))
   expect(readTail(home.transcript(sid), 400).length).toBeGreaterThan(0)
 })

@@ -49,7 +49,7 @@ describe('link', () => {
 
     expect(rec).toMatchObject({ name: 'launch-plan', kind: 'project', cwd: '/work/site', claudeSessionId: SID, channelId: 'CH1', members: ['U1'] })
     expect(reg.get('launch-plan')).toEqual(rec)
-    expect(reg.getCursor('launch-plan')).toBe('d-13')
+    expect(reg.getCursor('launch-plan')).toBe('d-22')
     expect((t.calls.find((c) => c.fn === 'createPrivateChannel')!.args[0] as any).memberIds).toEqual(['OWNER', 'U1'])
 
     const sent = t.calls.filter((c) => c.fn === 'sendMessage').map((c) => c.args[1] as string)
@@ -60,6 +60,9 @@ describe('link', () => {
       '**Alara · 9 Dec 2026 at 10:01**\nShorter please, and check the README.',
       '**Claude · 9 Dec 2026 at 10:01**\nShorter draft:\n\nWe launch Friday.',
       '**Claude · 9 Dec 2026 at 10:02**\nConnected to #site.',
+      '**Alara · 9 Dec 2026 at 10:03**\nTyped while working.',
+      '**Alara · 9 Dec 2026 at 10:03**\nOption: A\nExtras: X, Y',
+      '**Claude · 9 Dec 2026 at 10:03**\nGot both answers.',
     ])
     expect(sent.at(-1)).toContain('/status')
 
