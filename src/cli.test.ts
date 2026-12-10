@@ -189,6 +189,26 @@ describe('set and list', () => {
     expect(lines.join('\n')).toContain('came back as session NEW-SID')
   })
 
+  test('send posts files from the session folder and prints what was posted', async () => {
+    const dir = join(root, 'work')
+    mkdirSync(dir)
+    writeFileSync(join(dir, 'shot.png'), 'png')
+    const { api, calls } = fakeApi()
+    const t = setup({ env: { CLAUDE_CODE_SESSION_ID: SID } })
+    t.reg.put(record('docs', { claudeSessionId: SID, cwd: dir, channelId: 'CH1' }))
+    const lines: string[] = []
+    const run = (...argv: string[]) =>
+      runCli(argv, { home, claudeHome: claude.root, env: { CLAUDE_CODE_SESSION_ID: SID }, out: (l) => lines.push(l), makeApi: () => api, runner: fakeRunner().runner, cwd: dir, tempDirs: [] })
+    expect(await run('send', 'shot.png', '--text', 'the header')).toBe(0)
+    expect(calls.find((c) => c.fn === 'sendFiles')!.args.slice(0, 1)).toEqual(['CH1'])
+    expect(lines.at(-1)).toContain("Posted to docs's channel CH1")
+    expect(lines.at(-1)).toContain('shot.png')
+    expect(await run('send', join(home, '.env'), '--outside-project')).toBe(1)
+    expect(lines.at(-1)).toContain('bot token')
+    expect(await run('send')).toBe(1)
+    expect(calls.filter((c) => c.fn === 'sendFiles').length).toBe(1)
+  })
+
   test('prime sends the rules to the session it runs in', async () => {
     claude.write(SID, [entry.reply('x')])
     const t = setup({ env: { CLAUDE_CODE_SESSION_ID: SID } })

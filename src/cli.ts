@@ -18,6 +18,7 @@ import {
 import { describeMode, parseModeWord } from './control'
 import { findLive, hostOf, HOST_LABEL, liveSessions } from './inbox'
 import { noteSessionId } from './bridge'
+import { sendToSession } from './send'
 import { branchSession, findRecord, linkSession, primeSession, type LinkDeps } from './link'
 import type { Runner } from './runner'
 import { readTail, transcriptInfo } from './transcript'
@@ -37,6 +38,10 @@ export type CliDeps = {
   now?: () => Date
   timeZone?: string
   postDelayMs?: number
+  /** Folder relative paths are resolved against; defaults to the process's. */
+  cwd?: string
+  /** Temp folders `send` accepts files from; defaults to the system's. */
+  tempDirs?: string[]
   /** Runs the bridge in the foreground; only the real CLI provides it. */
   runBridge?: (token: string) => Promise<void>
 }
@@ -52,6 +57,8 @@ const USAGE = `usage: claude-discord <command>
   link [--session <id>] [--name n] [--channel-name n] [--invite handle]... [--history n]
   unlink <name>
   branch <name> [--session s] [--from-message id] [--task text]
+  send <file>... [--text caption] [--outside-project] [--session s]
+                                            post images or files to the session's channel or thread
   prime [--session s]                       send the current Discord rules to a linked session again
   channel invite <handle> [--session s]
   channel remove <handle> [--session s]
@@ -64,6 +71,8 @@ const USAGE = `usage: claude-discord <command>
 --session takes a record name or a Claude session id. Inside a Claude session it defaults to that session.`
 
 type Parsed = { positional: string[]; flags: Map<string, string[]> }
+
+const BOOL_FLAGS = new Set(['outside-project'])
 
 function parseArgs(argv: string[]): Parsed {
   const positional: string[] = []
@@ -78,6 +87,7 @@ function parseArgs(argv: string[]): Parsed {
         value = key.slice(eq + 1)
         key = key.slice(0, eq)
       }
+      if (value === undefined && BOOL_FLAGS.has(key)) value = 'true'
       if (value === undefined) {
         value = argv[++i]
         if (value === undefined) fail(`--${key} needs a value`)
@@ -132,6 +142,8 @@ async function dispatch(argv: string[], deps: CliDeps): Promise<void> {
       return unlink(sub, deps, reg)
     case 'branch':
       return branch(p, sub, deps, reg)
+    case 'send':
+      return send(p, deps, reg)
     case 'prime':
       await primeSession(linkDeps(deps, reg), sessionKey(p, deps))
       return
@@ -312,6 +324,25 @@ async function branch(p: Parsed, name: string | undefined, deps: CliDeps, reg: R
     fromMessage: flag(p, 'from-message'),
     task: flag(p, 'task'),
   })
+}
+
+async function send(p: Parsed, deps: CliDeps, reg: Registry): Promise<void> {
+  const files = p.positional.slice(1)
+  if (files.length === 0) fail('usage: claude-discord send <file>... [--text caption] [--outside-project] [--session s]')
+  const rec = recordFor(p, deps, reg)
+  const sent = await sendToSession({
+    registry: reg,
+    api: deps.makeApi(token(deps)),
+    record: rec,
+    files,
+    text: flag(p, 'text'),
+    outsideProject: flag(p, 'outside-project') === 'true',
+    base: deps.cwd ?? process.cwd(),
+    temp: deps.tempDirs,
+  })
+  const where = rec.kind === 'thread' ? `thread ${sent.chatId}` : `channel ${sent.chatId}`
+  const list = sent.attachments.map((a) => `${a.name} (${Math.max(1, Math.round(a.size / 1024))} KB)`).join(', ')
+  deps.out(`Posted to ${rec.name}'s ${where} (message ${sent.id}): ${list}`)
 }
 
 function inviteText(handle: string, url: string, session: string): string {

@@ -1,4 +1,16 @@
+import { readFileSync, statSync } from 'fs'
+import { basename } from 'path'
+
 const BASE = 'https://discord.com/api/v10'
+
+/** Default per-file upload limit; servers with boosts allow more. docs.discord.com/developers/reference#uploading-files */
+export const MAX_FILE_BYTES = 20 * 1024 * 1024
+/** Largest whole request when sending a message. docs.discord.com/developers/resources/message#create-message */
+export const MAX_REQUEST_BYTES = 25 * 1024 * 1024
+/** Attachments per message. */
+export const MAX_FILES = 10
+
+export type FileToSend = { path: string; name?: string }
 
 export type Member = { id: string; username: string; displayName: string }
 
@@ -27,6 +39,11 @@ export type DiscordApi = {
   deleteChannel(channelId: string): Promise<void>
   /** Post a plain message. Mentions in the text do not ping anyone. */
   sendMessage(channelId: string, text: string): Promise<{ id: string }>
+  /**
+   * Post files, with optional text, as one message. Checks the count and size limits before
+   * uploading. Mentions in the text do not ping anyone.
+   */
+  sendFiles(channelId: string, files: FileToSend[], text?: string): Promise<{ id: string; attachments: { name: string; size: number }[] }>
   /** Public thread in a text channel, started from a message when `fromMessageId` is given. */
   createThread(channelId: string, name: string, fromMessageId?: string): Promise<{ id: string; name: string }>
   /** Name of a channel or thread. */
@@ -104,7 +121,7 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
   async function request<T>(
     method: string,
     path: string,
-    opts: { body?: unknown; needs: string },
+    opts: { body?: unknown; form?: () => FormData; needs: string },
   ): Promise<T> {
     const headers: Record<string, string> = { Authorization: `Bot ${token}` }
     let body: string | undefined
@@ -113,7 +130,8 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
       body = JSON.stringify(opts.body)
     }
     for (let attempt = 0; ; attempt++) {
-      const res = await fetchImpl(`${BASE}${path}`, { method, headers, body })
+      // A multipart body is built fresh for each attempt; fetch sets its Content-Type with the boundary.
+      const res = await fetchImpl(`${BASE}${path}`, { method, headers, body: opts.form ? opts.form() : body })
       if (res.status === 429 && attempt < MAX_RETRIES) {
         const data = (await res.json().catch(() => ({}))) as { retry_after?: number }
         const seconds = typeof data.retry_after === 'number' ? data.retry_after : 1
@@ -220,6 +238,38 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
         needs: 'Send Messages',
       })
       return { id: msg.id }
+    },
+
+    async sendFiles(channelId, files, text) {
+      if (files.length === 0) throw new Error('no files to send')
+      if (files.length > MAX_FILES) throw new Error(`Discord allows at most ${MAX_FILES} files per message; got ${files.length}`)
+      const parts = files.map((f) => {
+        const size = statSync(f.path).size
+        const name = (f.name ?? basename(f.path)).replace(/[\r\n"]/g, '_') || 'file'
+        if (size > MAX_FILE_BYTES) {
+          throw new Error(`${name} is ${(size / 1024 / 1024).toFixed(1)} MiB; Discord takes at most ${MAX_FILE_BYTES / 1024 / 1024} MiB per file`)
+        }
+        return { name, size, data: readFileSync(f.path) }
+      })
+      const total = parts.reduce((n, p) => n + p.size, 0) + (text?.length ?? 0)
+      if (total > MAX_REQUEST_BYTES) {
+        throw new Error(`these files add up to ${(total / 1024 / 1024).toFixed(1)} MiB; one Discord message takes at most ${MAX_REQUEST_BYTES / 1024 / 1024} MiB`)
+      }
+      const payload: Record<string, unknown> = {
+        allowed_mentions: { parse: [] },
+        attachments: parts.map((p, i) => ({ id: i, filename: p.name })),
+      }
+      if (text) payload.content = text.slice(0, 2000)
+      const msg = await request<{ id: string }>('POST', `/channels/${channelId}/messages`, {
+        form: () => {
+          const form = new FormData()
+          form.append('payload_json', JSON.stringify(payload))
+          parts.forEach((p, i) => form.append(`files[${i}]`, new Blob([p.data]), p.name))
+          return form
+        },
+        needs: 'Attach Files',
+      })
+      return { id: msg.id, attachments: parts.map((p) => ({ name: p.name, size: p.size })) }
     },
 
     async createThread(channelId, name, fromMessageId) {

@@ -1,5 +1,5 @@
 /** Fakes shared by the unit tests and the e2e script. */
-import { appendFileSync, mkdirSync, mkdtempSync, writeFileSync } from 'fs'
+import { appendFileSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import type { ChatPort } from './bridge'
@@ -119,6 +119,10 @@ export function fakeApi(members: Member[] = []) {
     async sendMessage(...a) {
       rec('sendMessage', a)
       return { id: `M${++msg}` }
+    },
+    async sendFiles(channelId, files, text) {
+      rec('sendFiles', [channelId, files, text])
+      return { id: `M${++msg}`, attachments: files.map((f) => ({ name: f.name ?? f.path, size: statSync(f.path).size })) }
     },
     async createThread(channelId, name, from) {
       rec('createThread', [channelId, name, from])

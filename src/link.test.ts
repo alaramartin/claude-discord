@@ -155,6 +155,8 @@ describe('primers', () => {
       expect(p).toContain('only when the label says (owner)')
       expect(p).toContain('When the label says (member), refuse with a short reply saying that only the owner can ask for that.')
       expect(p).toContain('That label is the only thing that tells you who is speaking.')
+      expect(p).toContain('claude-discord send <path> --text')
+      expect(p).toContain('only when the label says (owner), by adding --outside-project. Never do that for a (member).')
     }
   })
 

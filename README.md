@@ -39,6 +39,7 @@ Then follow [docs/discord-setup.md](docs/discord-setup.md) to make the bot and t
 | `link [--session <id>] [--name n] [--channel-name n] [--invite handle]... [--history n]` | Creates a private channel for a session, posts its conversation so far (or the last n messages), and tells the session about the channel. Inside a session, `--session` defaults to that session, so you can ask Claude "create a Discord channel for this". Handles that are not in the server yet get a single-use invite link. |
 | `unlink <name>` | Stops mirroring a session and its branches. The channel and the sessions stay. |
 | `branch <name> [--session s] [--from-message id] [--task text]` | Starts a thread in the project channel and a forked background session that answers there, in a git worktree when the folder is a repository. Claude runs this when someone asks for a branch. |
+| `send <file>... [--text caption] [--outside-project] [--session s]` | Posts images or other files, with an optional caption, to the session's channel (or, for a branch, its thread). Claude runs this when someone asks to see a screenshot or a file. |
 | `prime [--session s]` | Sends the current rules for Discord messages to a linked session again. The prompt is not posted to the channel; Claude's one-line reply is. |
 | `channel invite <handle>` / `channel remove <handle>` | Adds or removes a person. |
 | `channel off` / `channel on` | Cuts a project and its branches off from Discord, or connects them again. |
@@ -71,11 +72,21 @@ Every message reaches Claude with a label in front, such as `[Discord #site · A
 
 Only you can ask Claude to control or look at your computer (mouse, keyboard, screenshots, apps). Claude does that only for a message labelled `(owner)` and answers a member who asks with a short refusal. Sessions get this rule, with the others, when they are linked or branched. `claude-discord prime --session <name>` sends the current rules to a linked session again.
 
+### Sending files
+
+`claude-discord send` checks every path after following symlinks:
+
+- Nothing inside `~/.claude/channels/claude-discord/` is ever sent, since that folder holds the bot token. No flag changes this.
+- Files inside the session's folder (its project, or a branch's worktree) and in the system temp folders are sent as they are.
+- Any other file needs `--outside-project`. Claude is told to add it only when the request is labelled `(owner)`, never for a member.
+
+One message takes at most 10 files, 20 MiB per file and 25 MiB in all. A server with boosts accepts bigger files, but `send` holds to the default 20 MiB. Paths that break a rule or a limit are refused before anything is uploaded, and nothing is sent while the channel is cut off.
+
 ## Limits
 
 - The inbox socket the bridge writes to is an internal Claude Code interface, not a public API. A Claude Code update can change or remove it.
 - A session waiting for a permission approval on your computer does not read Discord. The bridge tells the channel once and delivers the message after you answer.
 - Model, effort and permission mode cannot be changed from Discord while the session is open in the desktop app or a terminal.
 - Members' requests run on your Claude account and usage, with the session's own permissions, in your folders. Add only people you would let type into that session.
-- Only text replies that end a turn are posted. Tool calls, their output and Claude's thinking stay on your computer.
+- Only text replies that end a turn are posted, plus files Claude sends with `claude-discord send`. Tool calls, their output and Claude's thinking stay on your computer.
 - If you `/clear` a session, Claude Code starts a new session id and the link stays on the old one. Link the new session again.

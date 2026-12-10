@@ -1,5 +1,8 @@
 import { describe, expect, test } from 'bun:test'
-import { createDiscordApi, DiscordApiError, toChannelName } from './discord-api'
+import { mkdtempSync, truncateSync, writeFileSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
+import { createDiscordApi, DiscordApiError, MAX_FILE_BYTES, toChannelName } from './discord-api'
 
 type Call = { url: string; method: string; headers: Record<string, string>; body: any }
 
@@ -10,7 +13,7 @@ function fake(responses: (Response | (() => Response))[]) {
       url,
       method: init.method ?? 'GET',
       headers: init.headers as Record<string, string>,
-      body: init.body ? JSON.parse(init.body as string) : undefined,
+      body: init.body instanceof FormData ? init.body : init.body ? JSON.parse(init.body as string) : undefined,
     })
     const next = responses.shift()!
     return typeof next === 'function' ? next() : next
@@ -267,5 +270,70 @@ describe('retry and errors', () => {
     const e = await createDiscordApi('t', f.impl).getBotUser().catch((x) => x)
     expect(e).toBeInstanceOf(DiscordApiError)
     expect(e.status).toBe(502)
+  })
+})
+
+describe('sendFiles', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cd-files-'))
+  const file = (name: string, bytes: number | string) => {
+    const p = join(dir, name)
+    if (typeof bytes === 'string') writeFileSync(p, bytes)
+    else {
+      writeFileSync(p, '')
+      truncateSync(p, bytes)
+    }
+    return p
+  }
+
+  test('multipart body: payload_json with attachments and files[n] parts', async () => {
+    const f = fake([json({ id: 'M1' })])
+    const a = file('shot.png', 'PNGDATA')
+    const b = file('notes.txt', 'hello')
+    const out = await createDiscordApi('t', f.impl).sendFiles('C', [{ path: a }, { path: b, name: 'renamed.txt' }], 'look @everyone')
+    expect(out).toEqual({ id: 'M1', attachments: [{ name: 'shot.png', size: 7 }, { name: 'renamed.txt', size: 5 }] })
+    const c = f.calls[0]
+    expect(c.url).toBe(`${BASE}/channels/C/messages`)
+    expect(c.method).toBe('POST')
+    expect(c.headers['Content-Type']).toBeUndefined()
+    const form = c.body as FormData
+    expect(JSON.parse(form.get('payload_json') as string)).toEqual({
+      allowed_mentions: { parse: [] },
+      attachments: [
+        { id: 0, filename: 'shot.png' },
+        { id: 1, filename: 'renamed.txt' },
+      ],
+      content: 'look @everyone',
+    })
+    const f0 = form.get('files[0]') as File
+    expect(f0.name).toBe('shot.png')
+    expect(await f0.text()).toBe('PNGDATA')
+    expect(((form.get('files[1]') as File).name)).toBe('renamed.txt')
+  })
+
+  test('no text means no content field; a 429 is retried with a fresh body', async () => {
+    const f = fake([json({ retry_after: 0 }, 429), json({ id: 'M2' })])
+    await createDiscordApi('t', f.impl).sendFiles('C', [{ path: file('a.txt', 'x') }])
+    expect(f.calls.length).toBe(2)
+    expect(f.calls[0].body).not.toBe(f.calls[1].body)
+    expect('content' in JSON.parse((f.calls[1].body as FormData).get('payload_json') as string)).toBe(false)
+  })
+
+  test('limits are checked before uploading', async () => {
+    const f = fake([])
+    const api = createDiscordApi('t', f.impl)
+    const small = file('s.txt', 'x')
+    await expect(api.sendFiles('C', Array(11).fill({ path: small }))).rejects.toThrow('at most 10 files')
+    await expect(api.sendFiles('C', [{ path: file('big.bin', MAX_FILE_BYTES + 1) }])).rejects.toThrow('at most 20 MiB per file')
+    const half = file('half.bin', 13 * 1024 * 1024)
+    await expect(api.sendFiles('C', [{ path: half }, { path: half }])).rejects.toThrow('at most 25 MiB')
+    await expect(api.sendFiles('C', [])).rejects.toThrow('no files')
+    expect(f.calls.length).toBe(0)
+  })
+
+  test('errors name the Attach Files permission', async () => {
+    const f = fake([json({ code: 50013, message: 'no' }, 403)])
+    const e = await createDiscordApi('t', f.impl).sendFiles('C', [{ path: file('p.txt', 'x') }]).catch((x) => x)
+    expect(e).toBeInstanceOf(DiscordApiError)
+    expect(e.hint).toContain('Attach Files')
   })
 })
