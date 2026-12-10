@@ -11,7 +11,7 @@ It runs on macOS with Bun and the Claude Code CLI.
 One process, the bridge, stays connected to Discord with your bot's token. For every linked session it:
 
 - watches the session's transcript in `~/.claude/projects` and posts your typed prompts and Claude's turn-ending replies to the channel
-- takes messages from the channel and hands them to the session. If the session is running (in the desktop app, a terminal or the background), the message goes into its inbox socket and is picked up as soon as Claude is free. If nothing is running, the bridge runs one turn with `claude -p --resume`, which adds to the same conversation.
+- takes messages from the channel and hands them to the session one at a time. Each message waits in the bridge until the session is free (no turn running, including one you typed yourself), so it gets a turn and an answer of its own. If the session is running (in the desktop app, a terminal or the background), the message then goes into its inbox socket. If nothing is running, the bridge runs one turn with `claude -p --resume`, which adds to the same conversation.
 
 Messages arrive in the session looking like `[Discord #channel · Ana (member)] can you check the tests?`, so Claude knows who is asking. Mentions arrive as names (`@Ana`, `#site`, `@Mods`, `:party:`), and Discord's own notices, such as "thread created" or a pin, are never delivered. Nothing that came from Discord is posted back.
 
@@ -56,7 +56,7 @@ Anyone in a channel (you and the people you added) can talk to Claude there. A f
 
 | Message | Who | Effect |
 | --- | --- | --- |
-| `/status` | anyone in the channel | Session name, model, effort, permission mode, whether it is paused, and where it runs. |
+| `/status` | anyone in the channel | Session name, model, effort, permission mode, whether it is paused, and where it runs. For a running session the model is the one its latest reply used, with the saved setting beside it when they differ. |
 | `/mode auto\|edits\|ask\|plan` | owner | Changes the permission mode. `bypass` is always refused. |
 | `/model <name>` | owner | Changes the model. |
 | `/effort low\|medium\|high\|xhigh\|max` | owner | Changes the effort level. |
@@ -71,16 +71,22 @@ To ask for a branch, just ask Claude in the channel to branch off; it runs `clau
 
 A branch can also be a session you started yourself, for example a child session the Claude desktop app shows nested under the project's session. `claude-discord branch <name> --adopt <id>` takes its Claude session id or its desktop id (`local_…`), creates the thread, links that session to it and sends it the rules. Nothing is launched, and nothing the session did before is posted. Model, effort and mode given with `--adopt` are saved but not applied, since the session runs in the app.
 
+`link` and `--adopt` save the model the session last answered with. Every branch thread gets you and the project's members as thread members, so it shows under the channel in your sidebar, and `channel invite` and `channel remove` change the branch threads along with the channel.
+
 ### What the squares mean
 
 Every message the bridge passes to Claude gets one reaction from the bot, which changes as the message moves along:
 
-- 🟨 received and waiting: queued behind another turn, or waiting for Claude to pick it up. A session waiting for an approval on your computer keeps its messages yellow.
+- 🟨 received and waiting: held until Claude finishes the turn it is on, or not picked up yet.
 - 🟦 Claude is working on it.
 - 🟩 done.
 - 🟥 it did not get through: Claude never picked it up, or the turn failed. The chat also gets a short note.
 
-Control messages such as `/status` and messages the bridge ignores get no square. A turn counts as done when Claude Code writes its end-of-turn entry, when the next turn starts, or when the session goes idle. If the bridge restarts, it settles the squares it left: a message that reached Claude turns green, one that never did turns red.
+Control messages such as `/status` and messages the bridge ignores get no square, and they are answered at once, even while messages are held. A turn counts as done when Claude Code writes its end-of-turn entry, when the next turn starts, or when the session goes idle.
+
+A turn can start at the very moment a message is handed over (you type something on your computer, say). Claude Code then shows the message to that turn as a side note instead of giving it a turn of its own. The bridge notices, waits until the session is free, and sends the message again with a line telling Claude it may already have seen it; it may say so in one line rather than answer twice.
+
+If the bridge restarts, it picks up where it left off: a message whose turn ended turns green, one whose turn is still running stays blue until it ends, and one that never got its own turn is sent again.
 
 ### Progress during long turns
 
@@ -107,7 +113,7 @@ One message takes at most 10 files, 20 MiB per file and 25 MiB in all. A server 
 ## Limits
 
 - The inbox socket the bridge writes to is an internal Claude Code interface, not a public API. A Claude Code update can change or remove it.
-- A session waiting for a permission approval on your computer does not read Discord. The bridge tells the channel once and delivers the message after you answer.
+- A session waiting for a permission approval does not read Discord. The bridge posts "Claude is waiting for the owner's approval in the Claude app" once per wait, in the chat the turn answers in; held messages go through after you answer.
 - Model, effort and permission mode cannot be changed from Discord while the session is open in the desktop app or a terminal.
 - In plan mode Claude Code chooses the planning model itself. A session set to Haiku answers with Sonnet while it is in plan mode and with Haiku again in auto. `/status` shows the model the session is set to, not the one plan mode picked.
 - Members' requests run on your Claude account and usage, with the session's own permissions, in your folders. Add only people you would let type into that session.

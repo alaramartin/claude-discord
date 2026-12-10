@@ -1,6 +1,7 @@
 import { statSync } from 'fs'
 import { randomUUID } from 'crypto'
 import { createActivity, SQUARE, type MessageRef } from './activity'
+import { turnSignal } from './turns'
 import { findLive, hostOf, inject as injectSocket, type LiveSession } from './inbox'
 import { planControl, type ControlCommand } from './control'
 import { cleanName, neutralise } from './label'
@@ -14,6 +15,9 @@ import {
   lastUuid,
   readEntries,
   sawDelivery,
+  sawFold,
+  latestModel,
+  readTail,
   Tailer,
   DISCORD_PREFIX,
   TOOL_PREFIX,
@@ -77,8 +81,11 @@ export type BridgeDeps = {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
-export const WAITING_NOTICE =
-  "Claude is waiting for an approval on the owner's computer. Your message goes through once that is answered."
+export const WAITING_NOTICE = "Claude is waiting for the owner's approval in the Claude app. It carries on once that is answered."
+
+/** Added to a message that was shown to a running turn instead of getting its own, when it is sent again. */
+export const RESENT_NOTE =
+  '\n\n(claude-discord: this message arrived while you were busy and was shown to you mid-turn without its own turn. It is sent again so it gets its own answer. If you already answered it, say so in one line.)'
 
 export { cleanName, neutralise } from './label'
 
@@ -138,82 +145,115 @@ export function createBridge(deps: BridgeDeps) {
     return next
   }
 
-  async function waitForDelivery(path: string | null, from: number, msgId: string, text: string): Promise<boolean> {
-    if (!path) return false
-    const t = new Tailer(path, { startOffset: from })
-    const seen: Entry[] = []
-    const end = Date.now() + deliveryTimeoutMs
-    while (Date.now() < end) {
-      seen.push(...t.poll())
-      if (sawDelivery(seen, msgId, text)) return true
-      await sleep(pollMs)
-    }
-    return false
+  /** True while the session can take a new message: no turn in progress and, when it runs, idle. */
+  function free(rec: SessionRecord, proc: LiveSession | null): boolean {
+    if (activity.current(rec.name) || headlessRunning.has(rec.name)) return false
+    return !proc || proc.status === 'idle'
   }
 
-  async function deliver(name: string, chatId: string, text: string, ref: MessageRef): Promise<void> {
-    let rec = registry.get(name)
-    if (!rec || isPaused(rec, registry.list())) {
-      activity.mark(name, ref, null)
-      return
-    }
-    replyChat.set(name, chatId)
-
-    let proc = live(rec)
-    if (proc?.status === 'waiting') {
-      await chat.send(chatId, WAITING_NOTICE)
-      while (proc?.status === 'waiting') {
-        await sleep(pollMs * 5)
-        proc = live(rec)
+  /**
+   * After writing a message to the inbox, watch the transcript until it gets its own turn ('started'),
+   * is dropped into a running turn ('folded'), or never shows up at all ('lost'). A message waiting in
+   * the inbox queue is watched for as long as the session runs.
+   */
+  async function watchDelivery(rec: SessionRecord, path: string | null, from: number, msgId: string, text: string): Promise<'started' | 'folded' | 'lost'> {
+    if (!path) return 'lost'
+    const t = new Tailer(path, { startOffset: from })
+    const seen: Entry[] = []
+    const giveUp = Date.now() + deliveryTimeoutMs
+    for (;;) {
+      seen.push(...t.poll())
+      const start = seen.find((e) => {
+        const sig = turnSignal(e)
+        return !!sig && 'start' in sig && sig.start === 'peer' && sig.msgId === msgId
+      })
+      if (start) {
+        activity.peerStarted(rec.name, msgId, replyChat.get(rec.name) ?? mainChat(rec), Date.parse(start.timestamp) || now())
+        return 'started'
       }
-      rec = registry.get(name)
+      if (sawFold(seen, text)) return 'folded'
+      const queued = sawDelivery(seen, msgId, text)
+      if (!queued && Date.now() > giveUp) return 'lost'
+      if (queued && !live(rec)) return 'lost'
+      await sleep(pollMs)
+    }
+  }
+
+  /**
+   * Give one Discord message to its session, one at a time per session. It is held until the session
+   * is free (no turn running, including one the owner typed), so it gets a turn of its own. When a turn
+   * starts in the moment between that check and the write, Claude Code shows the message to that turn
+   * instead; the bridge then sends it again once the session is free, with a note saying so.
+   */
+  async function deliver(name: string, chatId: string, text: string, ref: MessageRef): Promise<void> {
+    let body = text
+    for (let attempt = 0; ; attempt++) {
+      let rec = registry.get(name)
       if (!rec || isPaused(rec, registry.list())) {
         activity.mark(name, ref, null)
         return
       }
-    }
-
-    if (!proc) {
-      log(`${name}: no live process, running one headless turn`)
-      activity.mark(name, ref, SQUARE.working, { delivered: true })
-      headlessRunning.add(name)
-      try {
-        await runner.headless({
-          sessionId: rec.claudeSessionId,
-          cwd: rec.cwd,
-          model: rec.model,
-          effort: rec.effort,
-          mode: rec.permissionMode,
-          prompt: text,
-        })
-        activity.mark(name, ref, SQUARE.done)
-      } catch (err) {
-        activity.mark(name, ref, SQUARE.failed)
-        throw err
-      } finally {
-        // The turn's transcript entries (and its end) are picked up by the next poll.
-        headlessRunning.delete(name)
+      let proc = live(rec)
+      while (!free(rec, proc)) {
+        await sleep(pollMs * 5)
+        rec = registry.get(name)
+        if (!rec || isPaused(rec, registry.list())) {
+          activity.mark(name, ref, null)
+          return
+        }
+        proc = live(rec)
       }
-      return
-    }
-    if (!proc.messagingSocketPath) {
-      activity.mark(name, ref, SQUARE.failed)
-      await chat.send(chatId, 'Could not reach Claude: the session has no inbox. Try again after it restarts.')
-      return
-    }
-    const path = findTranscript(claudeHome, rec.claudeSessionId)
-    let from = 0
-    try {
-      if (path) from = statSync(path).size
-    } catch {}
-    const msgId = randomUUID()
-    activity.expectPeer(msgId, name, ref)
-    await inject(proc.messagingSocketPath, text, msgId)
-    if (!(await waitForDelivery(path, from, msgId, text))) {
-      log(`${name}: message ${msgId} not seen in the transcript`)
-      activity.forgetPeer(msgId)
+      replyChat.set(name, chatId)
+
+      if (!proc) {
+        log(`${name}: no live process, running one headless turn`)
+        activity.mark(name, ref, SQUARE.working, { stage: 'working', text: body })
+        headlessRunning.add(name)
+        try {
+          await runner.headless({
+            sessionId: rec.claudeSessionId,
+            cwd: rec.cwd,
+            model: rec.model,
+            effort: rec.effort,
+            mode: rec.permissionMode,
+            prompt: body,
+          })
+          activity.mark(name, ref, SQUARE.done)
+        } catch (err) {
+          activity.mark(name, ref, SQUARE.failed)
+          throw err
+        } finally {
+          // The turn's transcript entries (and its end) are picked up by the next poll.
+          headlessRunning.delete(name)
+        }
+        return
+      }
+      if (!proc.messagingSocketPath) {
+        activity.mark(name, ref, SQUARE.failed)
+        await chat.send(chatId, 'Could not reach Claude: the session has no inbox. Try again after it restarts.')
+        return
+      }
+      const path = findTranscript(claudeHome, rec.claudeSessionId)
+      let from = 0
+      try {
+        if (path) from = statSync(path).size
+      } catch {}
+      const msgId = randomUUID()
+      activity.expectPeer(msgId, name, ref)
+      await inject(proc.messagingSocketPath, body, msgId)
+      const outcome = await watchDelivery(rec, path, from, msgId, body)
+      if (outcome === 'started') return
+      activity.forgetPeer(msgId, name, ref)
+      if (outcome === 'folded' && attempt < 3) {
+        log(`${name}: message ${msgId} was shown to a running turn; sending it again once the session is free`)
+        body = text + RESENT_NOTE
+        activity.hold(name, ref, body)
+        continue
+      }
+      log(`${name}: message ${msgId} ${outcome === 'folded' ? 'kept being folded into running turns' : 'not seen in the transcript'}`)
       activity.mark(name, ref, SQUARE.failed)
       await chat.send(chatId, 'Claude did not pick up that message. It may be stuck; the owner can check on their computer.')
+      return
     }
   }
 
@@ -222,7 +262,9 @@ export function createBridge(deps: BridgeDeps) {
     if (!session) return
     const proc = live(session)
     const host = hostOf(proc)
-    const plan = planControl(cmd, { isOwner: msg.authorId === ownerId, session, host, paused: isPaused(session, registry.list()) })
+    const path = host !== 'none' && cmd.kind === 'status' ? findTranscript(claudeHome, session.claudeSessionId) : null
+    const liveModel = path ? latestModel(readTail(path)) : null
+    const plan = planControl(cmd, { isOwner: msg.authorId === ownerId, session, host, paused: isPaused(session, registry.list()), liveModel })
     if (plan.pauseProject) {
       for (const r of setProjectPaused(registry.list(), plan.pauseProject, true)) registry.put(r)
     }
@@ -259,7 +301,8 @@ export function createBridge(deps: BridgeDeps) {
     )
     if ('drop' in r) return
     if ('control' in r) {
-      await enqueue(r.session, () => control(msg, r.control, r.session, config.ownerId))
+      // Control commands do not wait behind held messages.
+      await control(msg, r.control, r.session, config.ownerId).catch((err) => log(`${r.session}: ${err instanceof Error ? err.message : err}`))
       return
     }
     const chatName = await chat.chatName(msg.chatId).catch(() => msg.chatId)
@@ -271,7 +314,7 @@ export function createBridge(deps: BridgeDeps) {
       attachments: msg.attachments,
     })
     const ref = { chatId: msg.chatId, messageId: msg.id }
-    activity.mark(r.deliverTo, ref, SQUARE.waiting)
+    activity.hold(r.deliverTo, ref, text)
     void enqueue(r.deliverTo, () => deliver(r.deliverTo, msg.chatId, text, ref))
   }
 
@@ -328,6 +371,26 @@ export function createBridge(deps: BridgeDeps) {
     if (!proc || proc.status === 'idle') activity.endTurn(rec.name)
   }
 
+  /** Sessions whose current wait for an approval has already been announced. */
+  const waitingNoted = new Set<string>()
+
+  /**
+   * A session stopped at a permission prompt (registry status "waiting") does not read Discord. Say so
+   * once per wait, in the chat its current turn answers in.
+   */
+  async function noteWaiting(rec: SessionRecord): Promise<void> {
+    const proc = live(rec)
+    if (proc?.status !== 'waiting') {
+      waitingNoted.delete(rec.name)
+      return
+    }
+    if (waitingNoted.has(rec.name)) return
+    waitingNoted.add(rec.name)
+    const chatId = activity.current(rec.name)?.chatId ?? replyChat.get(rec.name) ?? mainChat(rec)
+    log(`${rec.name}: waiting for ${proc.waitingFor ?? 'an approval'}`)
+    await chat.send(chatId, WAITING_NOTICE).catch((err) => log(`${rec.name}: waiting notice: ${err}`))
+  }
+
   let polling = false
   /** Post new transcript items for every linked session. */
   async function poll(): Promise<void> {
@@ -363,13 +426,16 @@ export function createBridge(deps: BridgeDeps) {
         }
         if (!settled.has(rec.name)) {
           settled.add(rec.name)
-          activity.settle(rec.name)
+          for (const m of activity.settle(rec.name, readEntries(cur.tailer.path), mainChat(rec))) {
+            void enqueue(rec.name, () => deliver(rec.name, m.ref.chatId, m.text, m.ref))
+          }
         }
         await drain(rec, cur.tailer, records)
         if (isPaused(rec, records)) {
           activity.endTurn(rec.name)
           continue
         }
+        await noteWaiting(rec)
         endIfIdle(rec)
         activity.tick(rec.name, config.progressUpdates !== false)
       }
@@ -378,11 +444,18 @@ export function createBridge(deps: BridgeDeps) {
     }
   }
 
-  /** Wait until every queued delivery and every Discord call it started has finished. */
+  /**
+   * Wait until every queued delivery and every Discord call it started has finished, polling the
+   * transcripts meanwhile (held messages wait for turns the poll sees end).
+   */
   async function idle(): Promise<void> {
     while (true) {
       const all = [...queues.values()]
-      await Promise.all(all)
+      const done = await Promise.race([Promise.all(all).then(() => true), sleep(pollMs * 2).then(() => false)])
+      if (!done) {
+        await poll()
+        continue
+      }
       if ([...queues.values()].every((p, i) => p === all[i]) && all.length === queues.size) break
     }
     await activity.flush()

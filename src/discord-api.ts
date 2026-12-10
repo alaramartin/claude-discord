@@ -46,6 +46,9 @@ export type DiscordApi = {
   sendFiles(channelId: string, files: FileToSend[], text?: string): Promise<{ id: string; attachments: { name: string; size: number }[] }>
   /** Public thread in a text channel, started from a message when `fromMessageId` is given. */
   createThread(channelId: string, name: string, fromMessageId?: string): Promise<{ id: string; name: string }>
+  /** Make a user a member of a thread, so it shows in their channel list. */
+  addThreadMember(threadId: string, userId: string): Promise<void>
+  removeThreadMember(threadId: string, userId: string): Promise<void>
   /** Name of a channel or thread. */
   getChannelName(channelId: string): Promise<string>
   /** Display name of a user: global name, else username. */
@@ -285,6 +288,14 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
             needs,
           })
       return { id: th.id, name: th.name }
+    },
+
+    async addThreadMember(threadId, userId) {
+      await request('PUT', `/channels/${threadId}/thread-members/${userId}`, { needs: 'Send Messages in Threads' })
+    },
+
+    async removeThreadMember(threadId, userId) {
+      await request('DELETE', `/channels/${threadId}/thread-members/${userId}`, { needs: 'Manage Threads' })
     },
 
     async getChannelName(channelId) {

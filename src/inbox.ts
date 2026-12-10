@@ -15,7 +15,10 @@ export type LiveSession = {
   name?: string
   kind?: string
   entrypoint?: string
+  /** "idle", "busy", "shell", or "waiting" while a permission prompt is open. */
   status?: string
+  /** What a waiting session waits for, e.g. "permission prompt". */
+  waitingFor?: string
   jobId?: string
   messagingSocketPath?: string
 }

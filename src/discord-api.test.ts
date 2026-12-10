@@ -128,6 +128,17 @@ describe('requests', () => {
     expect(f.calls[1].body).toEqual({ name: 'fix', auto_archive_duration: 10080 })
   })
 
+  test('thread members', async () => {
+    const f = fake([empty(), empty()])
+    const api = createDiscordApi('t', f.impl)
+    await api.addThreadMember('T', 'U')
+    await api.removeThreadMember('T', 'U')
+    expect(f.calls.map((c) => [c.method, c.url])).toEqual([
+      ['PUT', `${BASE}/channels/T/thread-members/U`],
+      ['DELETE', `${BASE}/channels/T/thread-members/U`],
+    ])
+  })
+
   test('getChannelName', async () => {
     const f = fake([json({ id: 'C', name: 'site' })])
     expect(await createDiscordApi('t', f.impl).getChannelName('C')).toBe('site')

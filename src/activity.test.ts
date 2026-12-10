@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { join } from 'path'
-import { createBridge, type ChatMessage } from './bridge'
+import { createBridge, RESENT_NOTE, WAITING_NOTICE, type ChatMessage } from './bridge'
 import { SQUARE } from './activity'
 import { openRegistry, type Registry } from './registry'
 import { formatElapsed, nextProgressAt, PROGRESS_FIRST_MS, progressText, turnSignal } from './turns'
@@ -35,7 +35,9 @@ const msg = (m: Partial<ChatMessage> = {}): ChatMessage => ({
   ...m,
 })
 
-function setup(opts: { live?: boolean; status?: string; inject?: 'start' | 'queue' | 'nothing'; failReactions?: boolean; headlessFails?: boolean } = {}) {
+type InjectMode = 'start' | 'fold-once' | 'nothing'
+
+function setup(opts: { live?: boolean; status?: string; inject?: InjectMode; failReactions?: boolean; headlessFails?: boolean } = {}) {
   const fake = fakeChat({ C1: 'proj' }, { failReactions: opts.failReactions })
   const { runner, calls } = fakeRunner({
     headless: async (o) => {
@@ -43,10 +45,11 @@ function setup(opts: { live?: boolean; status?: string; inject?: 'start' | 'queu
       home.append(SID, [entry.headless(o.prompt), entry.reply(`answer to ${o.prompt.split('] ')[1]}`), entry.stopHooks()])
     },
   })
-  if (opts.live) {
-    home.live({ pid: 4242, sessionId: SID, cwd: '/work/demo', status: opts.status ?? 'busy', entrypoint: 'claude-desktop', messagingSocketPath: '/tmp/none.sock' })
-  }
-  const ids: string[] = []
+  const setStatus = (status: string) =>
+    home.live({ pid: 4242, sessionId: SID, cwd: '/work/demo', status, entrypoint: 'claude-desktop', messagingSocketPath: '/tmp/none.sock' })
+  if (opts.live) setStatus(opts.status ?? 'idle')
+  const injected: { id: string; text: string }[] = []
+  let folds = opts.inject === 'fold-once' ? 1 : 0
   let clock = Date.now()
   const bridge = createBridge({
     registry: reg,
@@ -58,9 +61,15 @@ function setup(opts: { live?: boolean; status?: string; inject?: 'start' | 'queu
     deliveryTimeoutMs: 100,
     now: () => clock,
     inject: async (_sock, text, id) => {
-      ids.push(id)
-      if (opts.inject === 'queue') home.append(SID, [entry.enqueue(text)])
-      else if (opts.inject !== 'nothing') home.append(SID, [entry.peer(text, id)])
+      injected.push({ id, text })
+      if (opts.inject === 'nothing') return id
+      if (folds > 0) {
+        folds--
+        // A turn started just before the write: Claude Code shows the message to it and drops it from the queue.
+        home.append(SID, [entry.prompt('typed just now'), entry.enqueue(text), { type: 'queue-operation', operation: 'remove', reason: 'absorbed_mid_turn', content: text }])
+        return id
+      }
+      home.append(SID, [entry.peer(text, id)])
       return id
     },
   })
@@ -72,11 +81,18 @@ function setup(opts: { live?: boolean; status?: string; inject?: 'start' | 'queu
     await bridge.poll()
     await bridge.idle()
   }
-  return { bridge, ...fake, calls, ids, advance, settle, at: () => clock }
+  /** Let deliveries run for a moment without waiting for them to finish. */
+  const tick = async () => {
+    for (let i = 0; i < 5; i++) {
+      await bridge.poll()
+      await new Promise((r) => setTimeout(r, 15))
+    }
+  }
+  return { bridge, ...fake, calls, injected, advance, settle, tick, setStatus, at: () => clock }
 }
 
-describe('status reactions', () => {
-  test('one message through a live session: yellow, blue, green, one square at a time', async () => {
+describe('status reactions and one message at a time', () => {
+  test('one message through an idle live session: yellow, blue, green, one square at a time', async () => {
     const t = setup({ live: true })
     await t.bridge.poll()
     const m = msg()
@@ -89,46 +105,59 @@ describe('status reactions', () => {
     expect(t.reactionLog.filter((l) => l.startsWith(m.id))).toEqual([`${m.id} +${Y}`, `${m.id} +${B}`, `${m.id} -${Y}`, `${m.id} +${G_}`, `${m.id} -${B}`])
   })
 
-  test('three queued messages go yellow together, then blue and green one after another', async () => {
-    const t = setup({ live: true, inject: 'queue' })
+  test('three messages sent during a running turn are held, then each gets its own turn in order', async () => {
+    const t = setup({ live: true, status: 'busy' })
+    await t.bridge.poll()
+    home.append(SID, [entry.prompt('long local job')])
     await t.bridge.poll()
     const ms = [msg({ content: 'one' }), msg({ content: 'two' }), msg({ content: 'three' })]
     for (const m of ms) await t.bridge.handleMessage(m)
-    await t.settle()
+    await t.tick()
+    expect(t.injected).toEqual([])
     expect(ms.map((m) => t.reactions.get(m.id))).toEqual([[Y], [Y], [Y]])
+
+    home.append(SID, [entry.reply('local job done'), entry.turnEnd()])
+    t.setStatus('idle')
     for (let i = 0; i < 3; i++) {
-      home.append(SID, [entry.peer(`x`, t.ids[i])])
-      await t.settle()
+      await t.tick()
+      expect(t.injected.length).toBe(i + 1)
+      expect(t.injected[i].text).toEndWith(['one', 'two', 'three'][i])
       expect(ms.map((m) => t.reactions.get(m.id)![0])).toEqual(ms.map((_, j) => (j < i ? G_ : j === i ? B : Y)))
       home.append(SID, [entry.reply(`reply ${i}`), entry.turnEnd()])
-      await t.settle()
     }
+    await t.settle()
     expect(ms.map((m) => t.reactions.get(m.id))).toEqual([[G_], [G_], [G_]])
-    expect(t.posted.map((p) => p.text)).toEqual(['reply 0', 'reply 1', 'reply 2'])
+    expect(t.posted.map((p) => p.text)).toEqual(['**Alara (on their computer):** long local job', 'local job done', 'reply 0', 'reply 1', 'reply 2'])
   })
 
-  test('a turn that ends on a tool call or is interrupted still turns green when the next turn starts', async () => {
-    const t = setup({ live: true, inject: 'queue' })
+  test('a message folded into a turn that started at the same moment is sent again on its own, with a note', async () => {
+    const t = setup({ live: true, inject: 'fold-once' })
     await t.bridge.poll()
-    const [a, b] = [msg(), msg()]
-    await t.bridge.handleMessage(a)
-    await t.bridge.handleMessage(b)
+    const m = msg({ content: 'are the tests green?' })
+    await t.bridge.handleMessage(m)
+    await t.tick()
+    expect(t.injected.length).toBe(1)
+    expect(t.reactions.get(m.id)).toEqual([Y])
+    home.append(SID, [entry.reply('answer to the typed prompt'), entry.turnEnd()])
+    await t.tick()
+    expect(t.injected.length).toBe(2)
+    expect(t.injected[1].text).toBe(t.injected[0].text + RESENT_NOTE)
+    expect(t.injected[1].text).toStartWith('[Discord #proj · Alara (owner)] are the tests green?')
+    expect(t.reactions.get(m.id)).toEqual([B])
+    home.append(SID, [entry.reply('yes'), entry.turnEnd()])
     await t.settle()
-    home.append(SID, [entry.peer('a', t.ids[0]), entry.tool('Bash', { command: 'sleep 100' })])
-    await t.settle()
-    home.append(SID, [entry.peer('b', t.ids[1])])
-    await t.settle()
-    expect(t.reactions.get(a.id)).toEqual([G_])
-    expect(t.reactions.get(b.id)).toEqual([B])
+    expect(t.reactions.get(m.id)).toEqual([G_])
   })
 
-  test('an idle session with no end entry settles the open turn', async () => {
-    const t = setup({ live: true, status: 'busy' })
+  test('a turn that ends without an end entry settles once the session is idle', async () => {
+    const t = setup({ live: true })
     await t.bridge.poll()
     const m = msg()
     await t.bridge.handleMessage(m)
     await t.settle()
-    home.live({ pid: 4242, sessionId: SID, status: 'idle', entrypoint: 'claude-desktop', messagingSocketPath: '/tmp/none.sock' })
+    expect(t.reactions.get(m.id)).toEqual([B])
+    home.append(SID, [entry.tool('Bash', { command: 'x' })])
+    await t.settle()
     t.advance(6000)
     await t.settle()
     expect(t.reactions.get(m.id)).toEqual([G_])
@@ -145,7 +174,7 @@ describe('status reactions', () => {
     expect(t.posted.map((p) => p.text)).toEqual(['answer to hello'])
   })
 
-  test('failures turn red: unconfirmed delivery (with the notice) and a failed headless turn', async () => {
+  test('failures turn red: never picked up (with the notice) and a failed headless turn', async () => {
     const t = setup({ live: true, inject: 'nothing' })
     const m = msg()
     await t.bridge.handleMessage(m)
@@ -162,26 +191,45 @@ describe('status reactions', () => {
     expect(h.reactions.get(m2.id)).toEqual([R])
   })
 
-  test('a waiting session keeps yellow', async () => {
-    const t = setup({ live: true, status: 'waiting' })
+  test('approval wait during a turn: one notice in that chat, square stays blue until the turn ends', async () => {
+    const t = setup({ live: true })
     await t.bridge.poll()
     const m = msg()
     await t.bridge.handleMessage(m)
-    await new Promise((r) => setTimeout(r, 30))
-    expect(t.reactions.get(m.id)).toEqual([Y])
-    home.live({ pid: 4242, sessionId: SID, status: 'idle', entrypoint: 'claude-desktop', messagingSocketPath: '/tmp/none.sock' })
     await t.settle()
+    t.setStatus('waiting')
+    await t.bridge.poll()
+    await t.bridge.poll()
+    expect(t.posted.map((p) => p.text)).toEqual([WAITING_NOTICE])
     expect(t.reactions.get(m.id)).toEqual([B])
+    const next = msg({ content: 'second' })
+    await t.bridge.handleMessage(next)
+    await t.tick()
+    expect(t.injected.length).toBe(1)
+    expect(t.reactions.get(next.id)).toEqual([Y])
+    t.setStatus('busy')
+    await t.bridge.poll()
+    t.setStatus('waiting')
+    await t.bridge.poll()
+    expect(t.posted.filter((p) => p.text === WAITING_NOTICE).length).toBe(2)
+    t.setStatus('idle')
+    home.append(SID, [entry.reply('done'), entry.turnEnd()])
+    await t.tick()
+    expect(t.reactions.get(m.id)).toEqual([G_])
+    expect(t.injected.length).toBe(2)
   })
 
-  test('control commands, dropped and paused messages get no reaction', async () => {
-    const t = setup()
+  test('control commands, dropped and paused messages get no reaction, and control is not held', async () => {
+    const t = setup({ live: true, status: 'busy' })
+    await t.bridge.poll()
+    home.append(SID, [entry.prompt('long local job')])
+    await t.bridge.poll()
     await t.bridge.handleMessage(msg({ content: '/status' }))
+    expect(t.posted.at(-1)!.text).toContain('Session: proj')
     await t.bridge.handleMessage(msg({ authorId: 'STRANGER' }))
     await t.bridge.handleMessage(msg({ content: 'cut off from claude' }))
     await t.bridge.handleMessage(msg({ content: 'while paused' }))
     await t.bridge.handleMessage(msg({ content: 'reconnect to claude' }))
-    await t.settle()
     expect(t.reactionLog).toEqual([])
   })
 
@@ -196,19 +244,32 @@ describe('status reactions', () => {
     expect(t.reactionLog.length).toBeGreaterThan(0)
   })
 
-  test('a restarted bridge settles squares the previous one left: delivered to green, never delivered to red', async () => {
+  test('a restarted bridge: green only for turns that ended, running ones follow, undelivered ones go again', async () => {
+    const ended = entry.peer('[Discord #proj · Alara (owner)] a', 'id-ended')
+    const running = entry.peer('[Discord #proj · Alara (owner)] b', 'id-running')
+    home.append(SID, [ended, entry.reply('ra'), entry.turnEnd(), running])
     reg.setInflight('proj', [
-      { chatId: 'C1', messageId: 'old1', emoji: B, delivered: true } as any,
-      { chatId: 'C1', messageId: 'old2', emoji: Y, delivered: true } as any,
-      { chatId: 'C1', messageId: 'old3', emoji: Y, delivered: false } as any,
+      { chatId: 'C1', messageId: 'old1', emoji: B, stage: 'working', msgId: 'id-ended', text: 'a' },
+      { chatId: 'C1', messageId: 'old2', emoji: B, stage: 'working', msgId: 'id-running', text: 'b' },
+      { chatId: 'C1', messageId: 'old3', emoji: Y, stage: 'sent', msgId: 'id-folded', text: '[Discord #proj · Alara (owner)] c' },
+      { chatId: 'C1', messageId: 'old4', emoji: Y, stage: 'held', text: '[Discord #proj · Alara (owner)] d' },
+      { chatId: 'C1', messageId: 'old5', emoji: Y, stage: 'held' },
     ])
-    const t = setup()
-    await t.settle()
-    const of = (id: string) => t.reactionLog.filter((l) => l.startsWith(id))
-    expect(of('old1')).toEqual([`old1 +${G_}`, `old1 -${B}`])
-    expect(of('old2')).toEqual([`old2 +${G_}`, `old2 -${Y}`])
-    expect(of('old3')).toEqual([`old3 +${R}`, `old3 -${Y}`])
-    expect(reg.getInflight('proj')).toEqual([])
+    const t = setup({ live: true, status: 'busy' })
+    await t.tick()
+    expect(t.reactions.get('old1')).toEqual([G_])
+    expect(t.reactions.get('old2') ?? [B]).toEqual([B])
+    expect(t.reactions.get('old5')).toEqual([R])
+    expect(t.injected).toEqual([])
+    home.append(SID, [entry.reply('rb'), entry.turnEnd()])
+    t.setStatus('idle')
+    await t.tick()
+    expect(t.reactions.get('old2')).toEqual([G_])
+    expect(t.injected.map((i) => i.text)).toEqual(['[Discord #proj · Alara (owner)] c'])
+    home.append(SID, [entry.reply('rc'), entry.turnEnd()])
+    await t.tick()
+    expect(t.injected.map((i) => i.text)).toEqual(['[Discord #proj · Alara (owner)] c', '[Discord #proj · Alara (owner)] d'])
+    expect(t.reactions.get('old3')).toEqual([G_])
   })
 })
 

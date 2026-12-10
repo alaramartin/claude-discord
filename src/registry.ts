@@ -39,8 +39,20 @@ export type Config = {
   progressUpdates?: boolean
 }
 
-/** A Discord message whose status reaction the bridge has not settled yet. */
-export type Inflight = { chatId: string; messageId: string; emoji: string }
+/**
+ * A Discord message the bridge has accepted but whose turn has not ended. Kept beside the cursor so a
+ * restarted bridge can finish it: `held` was never given to Claude, `sent` went into the inbox under
+ * `msgId`, `working` is a turn in progress (`msgId` set for inbox turns, absent for headless ones).
+ */
+export type Inflight = {
+  chatId: string
+  messageId: string
+  emoji: string
+  stage?: 'held' | 'sent' | 'working'
+  /** The text given to the session, so a message that never got its turn can be sent again. */
+  text?: string
+  msgId?: string
+}
 
 /** State directory: env CLAUDE_DISCORD_HOME, else ~/.claude/channels/claude-discord. */
 export function homeDir(env: Record<string, string | undefined> = process.env): string {

@@ -8,6 +8,7 @@ import {
   RECONNECTED,
   ALREADY_CONNECTED,
   type ControlCommand,
+  modelLine,
 } from './control'
 import type { SessionRecord } from './registry'
 
@@ -25,6 +26,22 @@ const session: SessionRecord = {
   createdAt: '2026-01-01T00:00:00.000Z',
 }
 const threadSession: SessionRecord = { ...session, name: 'alpha--fix', kind: 'thread', parent: 'alpha', threadId: 'T1' }
+
+describe('model line', () => {
+  test('the live model is shown when it differs from the saved setting', () => {
+    expect(modelLine('haiku', 'claude-haiku-5-5')).toBe('haiku')
+    expect(modelLine('claude-haiku-5-5', 'claude-haiku-5-5')).toBe('claude-haiku-5-5')
+    expect(modelLine('haiku', 'claude-sonnet-5-5')).toBe('claude-sonnet-5-5 (saved setting: haiku)')
+    expect(modelLine(undefined, 'claude-opus-5-5')).toBe('claude-opus-5-5 (saved setting: default)')
+    expect(modelLine(undefined, null)).toBe('default')
+    expect(modelLine('opus', null)).toBe('opus')
+  })
+
+  test('/status uses it', () => {
+    const reply = planControl({ kind: 'status' }, { isOwner: true, session, host: 'desktop', liveModel: 'claude-opus-5-5' }).reply!
+    expect(reply).toContain('Model: claude-opus-5-5 (saved setting: sonnet)')
+  })
+})
 
 describe('parseControl', () => {
   const cases: [string, ControlCommand | null][] = [

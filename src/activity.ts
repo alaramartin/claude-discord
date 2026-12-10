@@ -9,7 +9,7 @@ import type { Entry } from './transcript'
 import { activityOf, interimText, nextProgressAt, noReplyText, PROGRESS_FIRST_MS, progressText, turnSignal } from './turns'
 
 export const SQUARE = {
-  /** Received and waiting: queued behind another turn, or waiting for delivery. */
+  /** Received and waiting: held until the session is free, or not picked up yet. */
   waiting: '🟨',
   /** Claude is working on it. */
   working: '🟦',
@@ -19,14 +19,17 @@ export const SQUARE = {
 
 export type Square = (typeof SQUARE)[keyof typeof SQUARE]
 export type MessageRef = { chatId: string; messageId: string }
+export type Stage = NonNullable<Inflight['stage']>
 
-type Mark = MessageRef & { session: string; emoji: Square | null; delivered: boolean; chain: Promise<void> }
+type Mark = MessageRef & { session: string; emoji: Square | null; stage: Stage; text?: string; msgId?: string; chain: Promise<void> }
 
 type Turn = {
   /** When the turn started, ms. */
   start: number
-  /** The Discord message this turn answers, when it came from Discord through the inbox. */
+  /** The Discord message this turn answers, when it came from Discord. */
   ref?: MessageRef
+  /** The inbox msg_id that started it. */
+  msgId?: string
   /** Chat the turn answers in, where the progress message goes. */
   chatId: string
   replied: boolean
@@ -48,6 +51,9 @@ export type ActivityDeps = {
 
 const FINAL = new Set<Square | null>([SQUARE.done, SQUARE.failed, null])
 
+const timeOf = (e: Entry, fallback: number) =>
+  typeof e.timestamp === 'string' && !Number.isNaN(Date.parse(e.timestamp)) ? Date.parse(e.timestamp) : fallback
+
 export function createActivity(deps: ActivityDeps) {
   const { chat, registry, log, now } = deps
   const marks = new Map<string, Mark>()
@@ -63,9 +69,10 @@ export function createActivity(deps: ActivityDeps) {
   }
 
   function persist(session: string): void {
-    const list: (Inflight & { delivered?: boolean })[] = []
+    const list: Inflight[] = []
     for (const m of marks.values()) {
-      if (m.session === session && m.emoji) list.push({ chatId: m.chatId, messageId: m.messageId, emoji: m.emoji, delivered: m.delivered })
+      if (m.session !== session || !m.emoji) continue
+      list.push({ chatId: m.chatId, messageId: m.messageId, emoji: m.emoji, stage: m.stage, ...(m.text ? { text: m.text } : {}), ...(m.msgId ? { msgId: m.msgId } : {}) })
     }
     try {
       registry.setInflight(session, list)
@@ -74,43 +81,67 @@ export function createActivity(deps: ActivityDeps) {
     }
   }
 
-  /** Show one square on a message, replacing the bot's previous one. null removes it. */
-  function mark(session: string, ref: MessageRef, emoji: Square | null, opts: { delivered?: boolean } = {}): void {
+  /**
+   * Show one square on a message, replacing the bot's previous one (null removes it), and record how
+   * far the message has got.
+   */
+  function mark(session: string, ref: MessageRef, emoji: Square | null, at: { stage?: Stage; text?: string; msgId?: string } = {}): void {
     let m = marks.get(ref.messageId)
     if (!m) {
-      m = { ...ref, session, emoji: null, delivered: false, chain: Promise.resolve() }
+      m = { ...ref, session, emoji: null, stage: 'held', chain: Promise.resolve() }
       marks.set(ref.messageId, m)
     }
-    if (opts.delivered) m.delivered = true
-    if (m.emoji === emoji) return
+    if (at.stage) m.stage = at.stage
+    if (at.text !== undefined) m.text = at.text
+    if (at.msgId !== undefined) m.msgId = at.msgId
     const prev = m.emoji
-    m.emoji = emoji
-    // Add the new square before removing the old one, so the message is never left without one.
-    m.chain = track(
-      m.chain.then(async () => {
-        if (emoji) await chat.react(ref.chatId, ref.messageId, emoji).catch(fail(`reaction ${emoji} on ${ref.messageId}`))
-        if (prev) await chat.unreact(ref.chatId, ref.messageId, prev).catch(fail(`removing ${prev} from ${ref.messageId}`))
-      }),
-    )
+    if (prev !== emoji) {
+      m.emoji = emoji
+      // Add the new square before removing the old one, so the message is never left without one.
+      m.chain = track(
+        m.chain.then(async () => {
+          if (emoji) await chat.react(ref.chatId, ref.messageId, emoji).catch(fail(`reaction ${emoji} on ${ref.messageId}`))
+          if (prev) await chat.unreact(ref.chatId, ref.messageId, prev).catch(fail(`removing ${prev} from ${ref.messageId}`))
+        }),
+      )
+    }
     if (FINAL.has(emoji)) marks.delete(ref.messageId)
     persist(session)
   }
 
-  /** A message going into a live session's inbox under this msg_id; its turn start turns it blue. */
+  /** A message held for a session until it is free. */
+  function hold(session: string, ref: MessageRef, text: string): void {
+    mark(session, ref, SQUARE.waiting, { stage: 'held', text })
+  }
+
+  /** A message going into a live session's inbox under this msg_id; its own turn start turns it blue. */
   function expectPeer(msgId: string, session: string, ref: MessageRef): void {
     peers.set(msgId, { session, ref })
-    mark(session, ref, SQUARE.waiting, { delivered: true })
+    mark(session, ref, SQUARE.waiting, { stage: 'sent', msgId })
   }
 
-  function forgetPeer(msgId: string): void {
+  /** The message was not given its own turn (folded into another, or never picked up). */
+  function forgetPeer(msgId: string, session: string, ref: MessageRef): void {
     peers.delete(msgId)
+    mark(session, ref, SQUARE.waiting, { stage: 'held', msgId: '' })
   }
 
-  function beginTurn(session: string, chatId: string, at: number, ref?: MessageRef): void {
+  function beginTurn(session: string, chatId: string, at: number, ref?: MessageRef, msgId?: string): void {
     endTurn(session)
     const t = now()
-    turns.set(session, { start: Math.min(at, t), chatId, ref, replied: false, lastEntryAt: t, nextAt: PROGRESS_FIRST_MS })
-    if (ref) mark(session, ref, SQUARE.working)
+    turns.set(session, { start: Math.min(at, t), chatId, ref, msgId, replied: false, lastEntryAt: t, nextAt: PROGRESS_FIRST_MS })
+    if (ref) mark(session, ref, SQUARE.working, { stage: 'working' })
+  }
+
+  /**
+   * The turn for an inbox message has started (seen by the delivery that sent it). The same start
+   * entry seen again by the transcript poll is not a new turn.
+   */
+  function peerStarted(session: string, msgId: string, chatId: string, at: number): void {
+    if (turns.get(session)?.msgId === msgId) return
+    const peer = peers.get(msgId)
+    peers.delete(msgId)
+    beginTurn(session, chatId, at, peer?.ref, msgId)
   }
 
   /** End a session's current turn: settle its square, and drop or update its progress message. */
@@ -128,7 +159,7 @@ export function createActivity(deps: ActivityDeps) {
 
   /**
    * Follow one transcript entry of a session. `chatFor` gives the chat a turn of that origin answers
-   * in. Returns nothing; Discord calls happen in the background.
+   * in. Discord calls happen in the background.
    */
   function onEntry(session: string, e: Entry, chatFor: (origin: 'local' | 'discord') => string): void {
     const sig = turnSignal(e)
@@ -139,14 +170,9 @@ export function createActivity(deps: ActivityDeps) {
       return
     }
     if (sig && 'start' in sig) {
-      const at = typeof e.timestamp === 'string' && !Number.isNaN(Date.parse(e.timestamp)) ? Date.parse(e.timestamp) : now()
-      if (sig.start === 'peer') {
-        const peer = peers.get(sig.msgId)
-        peers.delete(sig.msgId)
-        beginTurn(session, chatFor('discord'), at, peer?.ref)
-      } else {
-        beginTurn(session, chatFor(sig.start === 'local' ? 'local' : 'discord'), at)
-      }
+      const at = timeOf(e, now())
+      if (sig.start === 'peer') peerStarted(session, sig.msgId, chatFor('discord'), at)
+      else beginTurn(session, chatFor(sig.start === 'local' ? 'local' : 'discord'), at)
       return
     }
     if (turn && e.type === 'assistant' && e.message?.stop_reason === 'tool_use' && Array.isArray(e.message.content)) {
@@ -187,25 +213,38 @@ export function createActivity(deps: ActivityDeps) {
     }
   }
 
-  function current(session: string): { start: number; lastEntryAt: number } | null {
+  function current(session: string): { start: number; lastEntryAt: number; chatId: string } | null {
     const t = turns.get(session)
-    return t ? { start: t.start, lastEntryAt: t.lastEntryAt } : null
+    return t ? { start: t.start, lastEntryAt: t.lastEntryAt, chatId: t.chatId } : null
   }
 
   /**
-   * Settle squares a previous bridge process left behind: a message that reached the session is
-   * marked done, one that never did is marked failed.
+   * Finish what a previous bridge process left: a message whose own turn ended turns green; one whose
+   * turn is still running stays blue until it ends; one that never got its own turn is returned to be
+   * delivered again (red when its text was not kept).
    */
-  function settle(session: string): void {
+  function settle(session: string, entries: Entry[], chatId: string): { ref: MessageRef; text: string }[] {
     // Messages this process already tracks are its own, not leftovers.
-    const list = (registry.getInflight(session) as (Inflight & { delivered?: boolean })[]).filter((i) => !marks.has(i.messageId))
-    if (list.length === 0) return
+    const list = registry.getInflight(session).filter((i) => !marks.has(i.messageId))
+    if (list.length === 0) return []
+    const again: { ref: MessageRef; text: string }[] = []
     for (const i of list) {
-      const final = i.delivered || i.emoji === SQUARE.working ? SQUARE.done : SQUARE.failed
-      marks.set(i.messageId, { chatId: i.chatId, messageId: i.messageId, session, emoji: i.emoji as Square, delivered: !!i.delivered, chain: Promise.resolve() })
-      mark(session, i, final)
+      const ref = { chatId: i.chatId, messageId: i.messageId }
+      marks.set(i.messageId, { ...ref, session, emoji: i.emoji as Square, stage: i.stage ?? 'held', text: i.text, msgId: i.msgId, chain: Promise.resolve() })
+      const startAt = ownTurnStart(entries, i)
+      if (startAt >= 0) {
+        if (turnEnded(entries, startAt)) mark(session, ref, SQUARE.done)
+        else if (i.msgId) {
+          peers.set(i.msgId, { session, ref })
+          peerStarted(session, i.msgId, chatId, timeOf(entries[startAt], now()))
+        } else mark(session, ref, SQUARE.failed)
+      } else if (i.text) {
+        mark(session, ref, SQUARE.waiting, { stage: 'held', msgId: '' })
+        again.push({ ref, text: i.text })
+      } else mark(session, ref, SQUARE.failed)
     }
-    log(`${session}: settled ${list.length} status reaction(s) left by the previous bridge`)
+    log(`${session}: picked up ${list.length} message(s) left by the previous bridge (${again.length} to deliver again)`)
+    return again
   }
 
   /** Wait for every Discord call started so far. */
@@ -213,7 +252,27 @@ export function createActivity(deps: ActivityDeps) {
     while (ops.size) await Promise.all([...ops])
   }
 
-  return { mark, expectPeer, forgetPeer, beginTurn, endTurn, onEntry, replied, tick, current, settle, flush }
+  return { mark, hold, expectPeer, forgetPeer, peerStarted, beginTurn, endTurn, onEntry, replied, tick, current, settle, flush }
+}
+
+/** Index of the entry that started this message's own turn, or -1. */
+function ownTurnStart(entries: Entry[], i: Inflight): number {
+  return entries.findIndex((e) => {
+    const sig = turnSignal(e)
+    if (!sig || !('start' in sig)) return false
+    if (sig.start === 'peer') return !!i.msgId && sig.msgId === i.msgId
+    if (sig.start === 'headless' && i.text) {
+      const c = e.message?.content
+      return (typeof c === 'string' ? c : '') === i.text
+    }
+    return false
+  })
+}
+
+/** Whether the turn starting at `from` has ended: an end entry, or another turn's start, comes after it. */
+function turnEnded(entries: Entry[], from: number): boolean {
+  for (let k = from + 1; k < entries.length; k++) if (turnSignal(entries[k])) return true
+  return false
 }
 
 export type Activity = ReturnType<typeof createActivity>

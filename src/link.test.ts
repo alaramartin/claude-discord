@@ -86,6 +86,12 @@ describe('link', () => {
     expect((t.runs[0].opts as any).sessionId).toBe(SID)
   })
 
+  test('stores the model the session actually answers with', async () => {
+    home.write(SID, [...desktop, { type: 'assistant', uuid: 'm1', message: { model: 'claude-haiku-5-5', content: [{ type: 'text', text: 'x' }], stop_reason: 'end_turn' } }, { type: 'assistant', uuid: 'm2', message: { model: '<synthetic>', content: [] } }])
+    const rec = await linkSession(deps().d, { config, sessionId: SID })
+    expect(rec.model).toBe('claude-haiku-5-5')
+  })
+
   test('refuses an already linked session and an unknown one', async () => {
     const t = deps()
     await linkSession(t.d, { config, sessionId: SID })
@@ -139,6 +145,22 @@ describe('branch', () => {
     expect(reg.get(rec.name)).toMatchObject({ model: 'opus', effort: 'max', permissionMode: 'plan' })
     const other = await branchSession(t.d, { session: 'site', name: 'partial', model: 'sonnet' })
     expect(other).toMatchObject({ model: 'sonnet', effort: 'low', permissionMode: 'acceptEdits' })
+  })
+
+  test('the owner and the members are added to the new thread; failures are warnings', async () => {
+    reg.update('site', { members: ['U1', 'U2'] })
+    const t = deps()
+    await branchSession(t.d, { session: 'site', name: 'shared' })
+    expect(t.calls.filter((c) => c.fn === 'addThreadMember').map((c) => c.args)).toEqual([
+      ['TH1', 'OWNER'],
+      ['TH1', 'U1'],
+      ['TH1', 'U2'],
+    ])
+    const { api } = fakeApi([], true)
+    t.d.api = api
+    const rec = await branchSession(t.d, { session: 'site', name: 'shared2' })
+    expect(rec.threadId).toBe('TH1')
+    expect(t.out.filter((l) => l.startsWith('warning: could not add user')).length).toBe(3)
   })
 
   test('plain fork when the folder is not a git repo', async () => {
@@ -201,9 +223,14 @@ describe('branch --adopt', () => {
     expect(rec).toMatchObject({ name: 'site--side', kind: 'thread', parent: 'site', claudeSessionId: CHILD, cwd: '/work/site/child', threadId: 'TH1', model: 'opus' })
     expect(reg.getCursor('site--side')).toBe('child-own')
     expect(t.runs).toEqual([])
+    expect(t.calls.filter((c) => c.fn === 'addThreadMember').map((c) => c.args)).toEqual([['TH1', 'OWNER']])
     expect(t.injected).toEqual([{ sock: '/tmp/child.sock', text: threadPrimer({ project: 'site', threadName: 'side' }) }])
     expect(t.out.at(-1)).toContain('Nothing was launched')
     expect(t.out.at(-1)).toContain('not applied')
+    reg.remove('site--side')
+    home.append(CHILD, [{ type: 'assistant', uuid: 'cm', message: { model: 'claude-sonnet-5-5', content: [{ type: 'text', text: 'x' }], stop_reason: 'end_turn' } }])
+    const again = await branchSession(t.d, { session: 'site', name: 'side2', adopt: CHILD })
+    expect(again.model).toBe('claude-sonnet-5-5')
   })
 
   test('by desktop host id, and a session that appears after a short wait', async () => {

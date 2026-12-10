@@ -370,6 +370,29 @@ async function channelInvite(p: Parsed, handle: string | undefined, deps: CliDep
   await api.addMember(rec.channelId!, m.id)
   if (m.id !== config.ownerId && !rec.members.includes(m.id)) reg.update(rec.name, { members: [...rec.members, m.id] })
   deps.out(`Added ${m.username} to ${rec.name}'s channel.`)
+  await eachBranchThread(reg, rec, deps, m.username, (threadId) => api.addThreadMember(threadId, m.id), 'add')
+}
+
+/** Apply a thread-membership change to every branch thread of a project; failures are reported, not fatal. */
+async function eachBranchThread(
+  reg: Registry,
+  project: SessionRecord,
+  deps: CliDeps,
+  who: string,
+  change: (threadId: string) => Promise<void>,
+  verb: 'add' | 'remove',
+): Promise<void> {
+  const threads = reg.list().filter((r) => r.kind === 'thread' && r.parent === project.name && r.threadId)
+  let done = 0
+  for (const t of threads) {
+    try {
+      await change(t.threadId!)
+      done++
+    } catch (err) {
+      deps.out(`warning: could not ${verb} ${who} ${verb === 'add' ? 'to' : 'from'} the thread of ${t.name}: ${err instanceof Error ? err.message : err}`)
+    }
+  }
+  if (done) deps.out(`${verb === 'add' ? 'Added to' : 'Removed from'} ${done} branch thread(s).`)
 }
 
 async function channelRemove(p: Parsed, handle: string | undefined, deps: CliDeps, reg: Registry): Promise<void> {
@@ -384,6 +407,7 @@ async function channelRemove(p: Parsed, handle: string | undefined, deps: CliDep
   reg.update(rec.name, { members: rec.members.filter((id) => id !== m!.id) })
   await api.removeMember(rec.channelId!, m!.id)
   deps.out(`Removed ${m!.username} from ${rec.name}'s channel.`)
+  await eachBranchThread(reg, rec, deps, m!.username, (threadId) => api.removeThreadMember(threadId, m!.id), 'remove')
 }
 
 async function channelPause(p: Parsed, paused: boolean, deps: CliDeps, reg: Registry): Promise<void> {

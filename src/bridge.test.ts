@@ -130,9 +130,10 @@ describe('inbound', () => {
 
   test('waiting session: one notice, delivery after it leaves the waiting state', async () => {
     const t = setup({ live: true, status: 'waiting' })
-    const done = t.bridge.handleMessage(msg({}))
-    await done
+    await t.bridge.handleMessage(msg({}))
     await new Promise((r) => setTimeout(r, 60))
+    await t.bridge.poll()
+    await t.bridge.poll()
     expect(t.posted.map((p) => p.text)).toEqual([WAITING_NOTICE])
     expect(t.injected).toEqual([])
     home.live({ pid: 4242, sessionId: SID, cwd: '/work/demo', status: 'idle', entrypoint: 'claude-desktop', messagingSocketPath: '/tmp/none.sock' })

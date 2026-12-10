@@ -15,7 +15,7 @@ import {
   type SessionRecord,
 } from './registry'
 import type { Runner } from './runner'
-import { findTranscript, history, lastUuid, readEntries, transcriptInfo, TOOL_PREFIX, type Item } from './transcript'
+import { findTranscript, history, lastUuid, latestModel, readEntries, transcriptInfo, TOOL_PREFIX, type Item } from './transcript'
 
 export type LinkDeps = {
   registry: Registry
@@ -146,6 +146,9 @@ export async function linkSession(deps: LinkDeps, o: LinkOpts): Promise<SessionR
     permissionMode: 'auto',
     createdAt: (deps.now?.() ?? new Date()).toISOString(),
   }
+  // The model the session actually answers with, so /status and headless turns use the same one.
+  const model = latestModel(entries)
+  if (model) rec.model = model
   const end = lastUuid(entries)
   if (end) registry.setCursor(name, end)
   registry.put(rec)
@@ -234,17 +237,39 @@ async function adoptBranch(
   const cwd = proc.cwd ?? project.cwd
 
   const thread = await api.createThread(project.channelId!, o.name, o.fromMessage)
-  const rec = newThreadRecord(project, { name: tname, threadId: thread.id, claudeSessionId: proc.sessionId, cwd, ...settings }, deps.now?.() ?? new Date())
-  // Nothing the session already did is posted. With no transcript yet, the bridge skips what it shares with the parent.
   const path = findTranscript(deps.claudeHome, proc.sessionId)
-  const end = path ? lastUuid(readEntries(path)) : null
+  const entries = path ? readEntries(path) : []
+  // An explicit --model wins; otherwise the model the adopted session answers with.
+  const model = o.model ?? latestModel(entries) ?? settings.model
+  const rec = newThreadRecord(project, { name: tname, threadId: thread.id, claudeSessionId: proc.sessionId, cwd, ...settings, model }, deps.now?.() ?? new Date())
+  // Nothing the session already did is posted. With no transcript yet, the bridge skips what it shares with the parent.
+  const end = lastUuid(entries)
   if (end) registry.setCursor(tname, end)
   registry.put(rec)
+  for (const line of await addThreadMembers(deps, project, thread.id)) deps.out(`warning: ${line}`)
   await tell(deps, rec, threadPrimer({ project: project.name, threadName: thread.name }))
   deps.out(
     `Branch ${tname}: thread #${thread.name} (${thread.id}) now follows session ${proc.sessionId} in ${cwd}. Nothing was launched. Model, effort and mode are saved on the record but not applied, since the session runs elsewhere.`,
   )
   return rec
+}
+
+/**
+ * Add the owner and the project's members to a branch thread, so it shows under the channel in their
+ * Discord sidebar. Returns a line per failure; failures do not stop the branch.
+ */
+export async function addThreadMembers(deps: LinkDeps, project: SessionRecord, threadId: string): Promise<string[]> {
+  const owner = deps.registry.readConfig()?.ownerId
+  const ids = [...new Set([...(owner ? [owner] : []), ...project.members])]
+  const failed: string[] = []
+  for (const id of ids) {
+    try {
+      await deps.api.addThreadMember(threadId, id)
+    } catch (err) {
+      failed.push(`could not add user ${id} to the thread: ${err instanceof Error ? err.message : err}`)
+    }
+  }
+  return failed
 }
 
 export function findRecord(registry: Registry, key: string): SessionRecord | null {
@@ -305,6 +330,7 @@ export async function branchSession(deps: LinkDeps, o: BranchOpts): Promise<Sess
     deps.now?.() ?? new Date(),
   )
   registry.put(rec)
+  for (const line of await addThreadMembers(deps, project, thread.id)) deps.out(`warning: ${line}`)
   deps.out(
     `Branch ${tname}: thread #${thread.name} (${thread.id}), session ${fork.sessionId}${worktree ? `, worktree ${worktree.path}` : ''}. It answers in the thread.`,
   )

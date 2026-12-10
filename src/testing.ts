@@ -114,7 +114,7 @@ export function fakeRunner(
   return { runner, calls }
 }
 
-export function fakeApi(members: Member[] = []) {
+export function fakeApi(members: Member[] = [], failThreadMembers = false) {
   const calls: { fn: string; args: unknown[] }[] = []
   const rec = (fn: string, args: unknown[]) => calls.push({ fn, args })
   let msg = 0
@@ -159,6 +159,14 @@ export function fakeApi(members: Member[] = []) {
     async createThread(channelId, name, from) {
       rec('createThread', [channelId, name, from])
       return { id: 'TH1', name }
+    },
+    async addThreadMember(...a) {
+      rec('addThreadMember', a)
+      if (failThreadMembers) throw new Error('Missing Access')
+    },
+    async removeThreadMember(...a) {
+      rec('removeThreadMember', a)
+      if (failThreadMembers) throw new Error('Missing Access')
     },
     async getChannelName(channelId) {
       return channelId === 'TH1' ? 'fix' : 'site'

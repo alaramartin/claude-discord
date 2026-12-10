@@ -15,7 +15,7 @@ import { createBridge, type ChatMessage } from '../src/bridge'
 import { branchSession, linkSession } from '../src/link'
 import { openRegistry } from '../src/registry'
 import { createRunner } from '../src/runner'
-import { claudeHome } from '../src/transcript'
+import { claudeHome, findTranscript, readEntries } from '../src/transcript'
 import { findLive } from '../src/inbox'
 import { fakeApi, fakeChat, tempDir } from '../src/testing'
 
@@ -103,17 +103,34 @@ async function main() {
   await bridge.idle()
   await checkSquares(m1.id, ['🟨', '🟦', '🟩'])
 
-  log('1b. a turn longer than 30 seconds gets a progress message, deleted when the reply arrives')
+  log('1b. a long turn: progress message, and three messages sent during it each get their own turn afterwards')
   const nb = posted.length
   const mb = msg("Use the Bash tool once, with run_in_background false, to run: python3 -c 'import time; time.sleep(40)' && echo done. It is safe. Wait for it to finish in this turn, then reply with exactly: slept")
   await bridge.handleMessage(mb)
-  await waitPost('the reply after the long turn', (p) => posted.indexOf(p) >= nb && /^\W*slept\W*$/i.test(p.text))
+  await waitFor('the long turn to start', () => reactions.get(mb.id)?.join('') === '🟦', 60_000)
+  await sleep(8000)
+  const words = ['one', 'two', 'three']
+  const during = words.map((w) => msg(`Reply with exactly the word: ${w}`))
+  for (const m of during) {
+    await bridge.handleMessage(m)
+    await sleep(1000)
+  }
+  if (during.some((m) => reactions.get(m.id)?.join('') !== '🟨')) throw new Error('messages sent during the turn were not held')
+  log('three messages held while the long turn runs: 🟨 🟨 🟨')
+  await waitPost('the reply after the long turn', (p) => posted.indexOf(p) >= nb && /\bslept\W*$/i.test(p.text))
+  for (const w of words) await waitPost(`the answer "${w}"`, (p) => posted.indexOf(p) >= nb && p.text.trim().toLowerCase().replace(/\W/g, '') === w)
+  const order = words.map((w) => posted.findIndex((p, i) => i >= nb && p.text.trim().toLowerCase().replace(/\W/g, '') === w))
+  if (!(order[0] < order[1] && order[1] < order[2])) throw new Error(`answers out of order: ${order}`)
   await bridge.idle()
   const progressMsgs = [...messages.values()].filter((m) => m.text.startsWith('⏳') || m.text.includes('without a reply'))
   for (const p of progressMsgs) log(`progress message (edits ${p.edits}, deleted ${!!p.deleted}): ${JSON.stringify(p.text)}`)
   if (progressMsgs.length !== 1 || !progressMsgs[0].deleted) throw new Error(`expected one deleted progress message, got ${progressMsgs.length}`)
-  if (/sleep 40/.test(progressMsgs[0].text)) throw new Error('the progress message showed the command')
+  if (/sleep/.test(progressMsgs[0].text)) throw new Error('the progress message showed the command')
   await checkSquares(mb.id, ['🟨', '🟦', '🟩'])
+  for (const m of during) await checkSquares(m.id, ['🟨', '🟦', '🟩'])
+  const peerTurns = readEntries(findTranscript(claude, main.sessionId)!).filter((e) => e.type === 'user' && e.origin?.kind === 'peer').length
+  const folded = readEntries(findTranscript(claude, main.sessionId)!).filter((e) => e.type === 'queue-operation' && e.operation === 'remove').length
+  log(`transcript: ${peerTurns} turns started from Discord, ${folded} messages folded into a running turn`)
 
   log('2. stopped session: Ana asks again, the bridge runs a headless turn')
   log(sh(['claude', 'stop', main.id], process.cwd()))

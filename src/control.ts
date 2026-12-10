@@ -101,6 +101,19 @@ export function describeMode(mode: PermissionMode): string {
   return MODE_LABEL[mode]
 }
 
+/** Whether a saved model name (an alias like "haiku" or a full id) names this model id. */
+export function sameModel(saved: string, id: string): boolean {
+  const a = saved.toLowerCase()
+  const b = id.toLowerCase()
+  return a === b || b.includes(a)
+}
+
+/** The model a session uses: its latest reply's model when that differs from the saved setting. */
+export function modelLine(saved: string | undefined, liveModel?: string | null): string {
+  if (!liveModel || (saved && sameModel(saved, liveModel))) return saved ?? liveModel ?? 'default'
+  return `${liveModel} (saved setting: ${saved ?? 'default'})`
+}
+
 /** What follows a saved settings change, by where the session runs. */
 function afterChange(host: Host): { note: string; restart: boolean } {
   switch (host) {
@@ -123,7 +136,15 @@ function afterChange(host: Host): { note: string; restart: boolean } {
  */
 export function planControl(
   cmd: ControlCommand,
-  ctx: { isOwner: boolean; session: SessionRecord; host: Host; /** The session or its project is cut off. */ paused?: boolean },
+  ctx: {
+    isOwner: boolean
+    session: SessionRecord
+    host: Host
+    /** The session or its project is cut off. */
+    paused?: boolean
+    /** Model of the session's latest reply, for a running session. */
+    liveModel?: string | null
+  },
 ): ControlPlan {
   const { isOwner, session, host } = ctx
   const change = (set: NonNullable<ControlPlan['patch']>['set'], what: string): ControlPlan => {
@@ -145,7 +166,7 @@ export function planControl(
     case 'status': {
       const lines = [
         `Session: ${session.name}${session.kind === 'thread' ? ` (branch of ${session.parent})` : ''}`,
-        `Model: ${session.model ?? 'default'}`,
+        `Model: ${modelLine(session.model, ctx.liveModel)}`,
         `Effort: ${session.effort ?? 'default'}`,
         `Permission mode: ${describeMode(session.permissionMode)}`,
         `Paused: ${session.paused ? 'yes' : 'no'}`,

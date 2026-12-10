@@ -303,3 +303,22 @@ export function sawDelivery(entries: Entry[], msgId: string, text: string): bool
       (e.type === 'queue-operation' && e.operation === 'enqueue' && e.content === text),
   )
 }
+
+/**
+ * Whether the inbox queue dropped this text without giving it a turn of its own. Claude Code does
+ * that when a message arrives during a turn and is shown to the running turn at a tool boundary
+ * ("queue-operation" "remove", reason "absorbed_mid_turn").
+ */
+export function sawFold(entries: Entry[], text: string): boolean {
+  return entries.some((e) => e.type === 'queue-operation' && e.operation === 'remove' && e.content === text)
+}
+
+/** Model of the latest assistant entry, e.g. "claude-haiku-5-5", or null. */
+export function latestModel(entries: Entry[]): string | null {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]
+    const m = e.type === 'assistant' ? e.message?.model : null
+    if (typeof m === 'string' && m && !m.startsWith('<')) return m
+  }
+  return null
+}

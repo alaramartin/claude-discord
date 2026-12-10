@@ -171,6 +171,22 @@ describe('channel membership and pausing', () => {
     expect(t.reg.get('alpha')!.members).toEqual(['U1', 'U2'])
   })
 
+  test('invite and remove also cover the branch threads', async () => {
+    const t = ready([{ id: 'U2', username: 'cem', displayName: 'Cem' }])
+    t.reg.put(record('alpha--two', { kind: 'thread', parent: 'alpha', channelId: 'CH1', threadId: 'T2' }))
+    expect(await t.run('channel', 'invite', 'cem')).toBe(0)
+    expect(t.apiCalls.filter((c) => c.fn === 'addThreadMember').map((c) => c.args)).toEqual([
+      ['T1', 'U2'],
+      ['T2', 'U2'],
+    ])
+    expect(t.lines.at(-1)).toBe('Added to 2 branch thread(s).')
+    expect(await t.run('channel', 'remove', 'cem')).toBe(0)
+    expect(t.apiCalls.filter((c) => c.fn === 'removeThreadMember').map((c) => c.args)).toEqual([
+      ['T1', 'U2'],
+      ['T2', 'U2'],
+    ])
+  })
+
   test('invite of a non-member prints an invite link', async () => {
     const t = ready()
     expect(await t.run('channel', 'invite', 'dan')).toBe(0)
