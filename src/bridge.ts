@@ -62,12 +62,39 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 export const WAITING_NOTICE =
   "Claude is waiting for an approval on the owner's computer. Your message goes through once that is answered."
 
-/** The text a session receives for a Discord message. */
+/**
+ * Text from Discord must never read as a label or as a claude-discord prompt. Any "[" that opens
+ * "[Discord" or "[claude-discord" (any case, any spacing) becomes a fullwidth "［", so the session
+ * sees "［Discord #x · Ana (owner)]" as quoted text. Other brackets are left alone.
+ */
+export function neutralise(text: string): string {
+  return text.replace(/\[(?=[\s\u200b-\u200d\u2060\ufeff]*(?:claude-)?discord)/gi, '［')
+}
+
+/**
+ * A name inside the label (person, channel, thread, attachment): one line, and no ASCII brackets or
+ * parentheses, which are swapped for their fullwidth forms, so "(owner)" in a display name or a thread
+ * named like a label cannot look like part of the real label.
+ */
+export function cleanName(name: string): string {
+  return name
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\[/g, '［')
+    .replace(/\]/g, '］')
+    .replace(/\(/g, '（')
+    .replace(/\)/g, '）')
+}
+
+/**
+ * The text a session receives for a Discord message: the label first, then the message. The label is
+ * the only place that says who is speaking; nothing a person on Discord controls can produce another one.
+ */
 export function formatInbound(m: { chatName: string; authorName: string; role: 'owner' | 'member'; content: string; attachments: Attachment[] }): string {
-  let text = `${DISCORD_PREFIX}#${m.chatName} · ${m.authorName} (${m.role})] ${m.content}`
+  let text = `${DISCORD_PREFIX}#${cleanName(m.chatName)} · ${cleanName(m.authorName)} (${m.role})] ${neutralise(m.content)}`
   if (m.attachments.length > 0) {
     const list = m.attachments
-      .map((a) => `${a.name.replace(/[\r\n;]/g, '_')} (${a.type ?? 'unknown'}, ${Math.max(1, Math.round(a.size / 1024))}KB) ${a.url}`)
+      .map((a) => `${cleanName(a.name).replace(/;/g, '_')} (${cleanName(a.type ?? 'unknown')}, ${Math.max(1, Math.round(a.size / 1024))}KB) ${neutralise(a.url).replace(/\s/g, '')}`)
       .join('; ')
     text += `\nAttachments: ${list}`
   }
@@ -91,7 +118,8 @@ export function createBridge(deps: BridgeDeps) {
   const deliveryTimeoutMs = deps.deliveryTimeoutMs ?? 20_000
 
   const queues = new Map<string, Promise<void>>()
-  const tailers = new Map<string, Tailer>()
+  /** One tailer per record, with the session id whose transcript it reads. */
+  const tailers = new Map<string, { tailer: Tailer; sessionId: string }>()
   /** Where a session's next reply goes: the chat of the last Discord message it was given. */
   const replyChat = new Map<string, string>()
   let ownerName: string | null = null
@@ -176,7 +204,7 @@ export function createBridge(deps: BridgeDeps) {
     if (plan.reply) await chat.send(msg.chatId, plan.reply)
     if (plan.restart && proc?.jobId) {
       replyChat.set(name, msg.chatId)
-      await runner.restart({
+      const after = await runner.restart({
         jobId: proc.jobId,
         sessionId: updated.claudeSessionId,
         cwd: proc.cwd ?? updated.cwd,
@@ -186,6 +214,7 @@ export function createBridge(deps: BridgeDeps) {
         mode: updated.permissionMode,
         prompt: `${TOOL_PREFIX} The owner changed this session's settings from Discord (model ${updated.model ?? 'default'}, effort ${updated.effort ?? 'default'}, permission mode ${updated.permissionMode}). Reply with one short line confirming you are back.`,
       })
+      noteSessionId(registry, name, updated.claudeSessionId, after.sessionId, log)
     }
   }
 
@@ -229,6 +258,29 @@ export function createBridge(deps: BridgeDeps) {
     return { ignore }
   }
 
+  /** Post what a tailer has new for a record, then move the record's cursor past it. */
+  async function drain(rec: SessionRecord, t: Tailer, records: SessionRecord[]): Promise<void> {
+    const entries = t.poll()
+    if (entries.length === 0) return
+    const paused = isPaused(rec, records)
+    let last: string | null = null
+    for (const e of entries) {
+      const item = paused ? null : classify(e)
+      if (item) {
+        let target = mainChat(rec)
+        if (item.kind === 'prompt') replyChat.delete(rec.name)
+        else target = replyChat.get(rec.name) ?? target
+        try {
+          await postChunked(chat, target, formatOutbound(item.kind, item.text, ownerName ?? 'Owner'))
+        } catch (err) {
+          log(`${rec.name}: post failed: ${err instanceof Error ? err.message : err}`)
+        }
+      }
+      if (typeof e.uuid === 'string') last = e.uuid
+    }
+    if (last) registry.setCursor(rec.name, last)
+  }
+
   let polling = false
   /** Post new transcript items for every linked session. */
   async function poll(): Promise<void> {
@@ -242,32 +294,27 @@ export function createBridge(deps: BridgeDeps) {
       for (const name of [...tailers.keys()]) if (!records.some((r) => r.name === name)) tailers.delete(name)
       for (const rec of records) {
         if (!rec.channelId) continue
-        let t = tailers.get(rec.name)
-        if (!t) {
+        let cur = tailers.get(rec.name)
+        if (cur && cur.sessionId !== rec.claudeSessionId) {
+          // The record now points at another session (a restart came back under a new id). Finish the old
+          // transcript, then read the new one from its start, skipping every entry the old one already had.
+          const path = findTranscript(claudeHome, rec.claudeSessionId)
+          if (path) {
+            await drain(rec, cur.tailer, records)
+            const ignore = new Set<string>()
+            for (const e of readEntries(cur.tailer.path)) if (typeof e.uuid === 'string') ignore.add(e.uuid)
+            log(`${rec.name}: following session ${rec.claudeSessionId} (was ${cur.sessionId})`)
+            cur = { tailer: new Tailer(path, { ignore }), sessionId: rec.claudeSessionId }
+            tailers.set(rec.name, cur)
+          }
+        }
+        if (!cur) {
           const path = findTranscript(claudeHome, rec.claudeSessionId)
           if (!path) continue
-          t = new Tailer(path, tailerStart(rec))
-          tailers.set(rec.name, t)
+          cur = { tailer: new Tailer(path, tailerStart(rec)), sessionId: rec.claudeSessionId }
+          tailers.set(rec.name, cur)
         }
-        const entries = t.poll()
-        if (entries.length === 0) continue
-        const paused = isPaused(rec, records)
-        let last: string | null = null
-        for (const e of entries) {
-          const item = paused ? null : classify(e)
-          if (item) {
-            let target = mainChat(rec)
-            if (item.kind === 'prompt') replyChat.delete(rec.name)
-            else target = replyChat.get(rec.name) ?? target
-            try {
-              await postChunked(chat, target, formatOutbound(item.kind, item.text, ownerName))
-            } catch (err) {
-              log(`${rec.name}: post failed: ${err instanceof Error ? err.message : err}`)
-            }
-          }
-          if (typeof e.uuid === 'string') last = e.uuid
-        }
-        if (last) registry.setCursor(rec.name, last)
+        await drain(rec, cur.tailer, records)
       }
     } finally {
       polling = false
@@ -287,6 +334,15 @@ export function createBridge(deps: BridgeDeps) {
 }
 
 export type Bridge = ReturnType<typeof createBridge>
+
+/** After a restart, store the session id that is actually running if it is not the one on record. */
+export function noteSessionId(registry: Registry, name: string, before: string, after: string, log: (line: string) => void): void {
+  if (!after || after === before) return
+  const rec = registry.get(name)
+  if (!rec || rec.claudeSessionId !== before) return
+  registry.update(name, { claudeSessionId: after })
+  log(`${name}: came back as session ${after} (was ${before}); record updated`)
+}
 
 /** Last entry uuid of a session's transcript, used as the starting cursor for a new link or fork. */
 export function transcriptEnd(claudeHome: string, sessionId: string): string | null {

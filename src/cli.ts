@@ -17,7 +17,8 @@ import {
 } from './registry'
 import { describeMode, parseModeWord } from './control'
 import { findLive, hostOf, HOST_LABEL, liveSessions } from './inbox'
-import { branchSession, findRecord, linkSession, type LinkDeps } from './link'
+import { noteSessionId } from './bridge'
+import { branchSession, findRecord, linkSession, primeSession, type LinkDeps } from './link'
 import type { Runner } from './runner'
 import { readTail, transcriptInfo } from './transcript'
 import { LABEL, logPath, plistPath, plistText } from './launchd'
@@ -51,6 +52,7 @@ const USAGE = `usage: claude-discord <command>
   link [--session <id>] [--name n] [--channel-name n] [--invite handle]... [--history n]
   unlink <name>
   branch <name> [--session s] [--from-message id] [--task text]
+  prime [--session s]                       send the current Discord rules to a linked session again
   channel invite <handle> [--session s]
   channel remove <handle> [--session s]
   channel off|on [--session s]
@@ -130,6 +132,9 @@ async function dispatch(argv: string[], deps: CliDeps): Promise<void> {
       return unlink(sub, deps, reg)
     case 'branch':
       return branch(p, sub, deps, reg)
+    case 'prime':
+      await primeSession(linkDeps(deps, reg), sessionKey(p, deps))
+      return
     case 'channel':
       switch (sub) {
         case 'invite':
@@ -374,7 +379,7 @@ async function set(p: Parsed, field: string | undefined, value: string | undefin
   const summary = `model ${next.model ?? 'default'}, effort ${next.effort ?? 'default'}, ${describeMode(next.permissionMode)} mode`
   if (host === 'background' && proc?.jobId) {
     deps.out(`${next.name}: ${summary}. Restarting the background session.`)
-    await deps.runner.restart({
+    const after = await deps.runner.restart({
       jobId: proc.jobId,
       sessionId: next.claudeSessionId,
       cwd: proc.cwd ?? next.cwd,
@@ -384,6 +389,7 @@ async function set(p: Parsed, field: string | undefined, value: string | undefin
       mode: next.permissionMode,
       prompt: '[claude-discord] The owner changed this session\'s settings. Reply with one short line confirming you are back.',
     })
+    noteSessionId(reg, next.name, next.claudeSessionId, after.sessionId, deps.out)
   } else if (host === 'none') {
     deps.out(`${next.name}: ${summary}. Used from the next Discord message.`)
   } else {

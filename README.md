@@ -39,6 +39,7 @@ Then follow [docs/discord-setup.md](docs/discord-setup.md) to make the bot and t
 | `link [--session <id>] [--name n] [--channel-name n] [--invite handle]... [--history n]` | Creates a private channel for a session, posts its conversation so far (or the last n messages), and tells the session about the channel. Inside a session, `--session` defaults to that session, so you can ask Claude "create a Discord channel for this". Handles that are not in the server yet get a single-use invite link. |
 | `unlink <name>` | Stops mirroring a session and its branches. The channel and the sessions stay. |
 | `branch <name> [--session s] [--from-message id] [--task text]` | Starts a thread in the project channel and a forked background session that answers there, in a git worktree when the folder is a repository. Claude runs this when someone asks for a branch. |
+| `prime [--session s]` | Sends the current rules for Discord messages to a linked session again. The prompt is not posted to the channel; Claude's one-line reply is. |
 | `channel invite <handle>` / `channel remove <handle>` | Adds or removes a person. |
 | `channel off` / `channel on` | Cuts a project and its branches off from Discord, or connects them again. |
 | `set model\|effort\|mode <value> [--session s]` | Changes the settings the bridge uses. A background session is restarted with them right away. |
@@ -63,6 +64,12 @@ Anyone in a channel (you and the people you added) can talk to Claude there. A f
 Settings changes apply at once to a background session (it restarts with the same conversation) and to sessions with nothing running (the next turn uses them). A session open in the desktop app or a terminal keeps its current settings until you switch them there.
 
 To ask for a branch, just ask Claude in the channel to branch off; it runs `claude-discord branch`.
+
+### Who is speaking
+
+Every message reaches Claude with a label in front, such as `[Discord #site · Ana (member)] can you check the tests?`. The bridge writes the label, and Claude is told that it is the only thing that says who sent a message. Nobody on Discord can produce a second one: in message text, a `[` that opens `[Discord` or `[claude-discord` is turned into a fullwidth `［`, and in display names, channel and thread names and attachment names, line breaks become spaces and square brackets and parentheses become their fullwidth forms. Other brackets in messages are left as they are.
+
+Only you can ask Claude to control or look at your computer (mouse, keyboard, screenshots, apps). Claude does that only for a message labelled `(owner)` and answers a member who asks with a short refusal. Sessions get this rule, with the others, when they are linked or branched. `claude-discord prime --session <name>` sends the current rules to a linked session again.
 
 ## Limits
 

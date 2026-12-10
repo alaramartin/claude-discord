@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { forkArgs, headlessArgs, parseJobId, restartArgs } from './runner'
+import { forkArgs, headlessArgs, parseJobId, restartArgs, runningSessionId } from './runner'
 import { plistText } from './launchd'
 
 test('headless turn', () => {
@@ -62,4 +62,15 @@ test('restoreWorktree rebuilds a removed worktree on its branch', async () => {
   Bun.spawnSync(['git', '-C', root, 'worktree', 'remove', path])
   await restoreWorktree({ root, branch: 'worktree-w' }, path)
   expect(existsSync(path)).toBe(true)
+})
+
+test('runningSessionId takes the newest session with that name started since the restart', () => {
+  const agents = [
+    { id: 'a', name: 'proj', sessionId: 'OLD', startedAt: 1_000 },
+    { id: 'b', name: 'proj', sessionId: 'NEW', startedAt: 100_000 },
+    { id: 'c', name: 'other', sessionId: 'X', startedAt: 200_000 },
+  ]
+  expect(runningSessionId(agents, 'proj', 99_000)).toBe('NEW')
+  expect(runningSessionId(agents, 'proj', 500_000)).toBeNull()
+  expect(runningSessionId([{ name: 'proj', startedAt: 100_000 }], 'proj', 99_000)).toBeNull()
 })

@@ -29,8 +29,11 @@ export type Runner = {
   headless(opts: HeadlessOpts): Promise<void>
   /** Background fork of a session. Returns the fork's ids and working directory. */
   fork(opts: ForkOpts): Promise<{ sessionId: string; jobId: string; cwd: string }>
-  /** Relaunch a background session with new settings, same conversation. */
-  restart(opts: RestartOpts): Promise<void>
+  /**
+   * Relaunch a background session with new settings, same conversation. Returns the session id that
+   * is running under the session's name afterwards, which can differ from the one it was given.
+   */
+  restart(opts: RestartOpts): Promise<{ sessionId: string; jobId: string }>
   /** Stop and remove a background session. */
   remove(jobId: string): Promise<void>
   /** Top folder of the git repository containing cwd, or null. */
@@ -68,6 +71,14 @@ export function restartArgs(o: RestartOpts): string[] {
 /** The 8-character job id from `claude --bg` output ("backgrounded · <id> · <name>"). */
 export function parseJobId(stdout: string): string | null {
   return /backgrounded\s+\S+\s+([0-9a-f]{8})\b/.exec(stdout)?.[1] ?? null
+}
+
+/** Session id of the newest background session with this name started at or after `since` (ms). */
+export function runningSessionId(agents: Agent[], name: string, since: number): string | null {
+  const hits = agents
+    .filter((a) => a.name === name && a.sessionId && (a.startedAt ?? 0) >= since - 5000)
+    .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0))
+  return hits[0]?.sessionId ?? null
 }
 
 export type Agent = { id?: string; sessionId?: string; name?: string; cwd?: string; state?: string; status?: string; startedAt?: number }
@@ -152,7 +163,10 @@ export function createRunner(claude = 'claude', opts: { headlessTimeoutMs?: numb
       await run([claude, 'rm', o.jobId], o.cwd, 30_000)
       // `claude rm` deletes a clean worktree and its branch; put it back so the session resumes in the same folder.
       if (tree && !existsSync(o.cwd)) await restoreWorktree(tree, o.cwd)
-      await launchBg(restartArgs(o), o.cwd, o.name, Date.now())
+      const since = Date.now()
+      const launched = await launchBg(restartArgs(o), o.cwd, o.name, since)
+      const running = runningSessionId(await agents(), o.name, since)
+      return { sessionId: running ?? launched.sessionId, jobId: launched.jobId }
     },
     async remove(jobId) {
       await run([claude, 'stop', jobId], process.cwd(), 30_000)

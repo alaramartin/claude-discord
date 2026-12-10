@@ -125,6 +125,12 @@ describe('requests', () => {
     expect(f.calls[1].body).toEqual({ name: 'fix', auto_archive_duration: 10080 })
   })
 
+  test('getChannelName', async () => {
+    const f = fake([json({ id: 'C', name: 'site' })])
+    expect(await createDiscordApi('t', f.impl).getChannelName('C')).toBe('site')
+    expect(f.calls[0].url).toBe(`${BASE}/channels/C`)
+  })
+
   test('getUserName prefers the global name', async () => {
     const f = fake([json({ id: '1', username: 'al', global_name: 'Alara' }), json({ id: '2', username: 'bo', global_name: null })])
     const api = createDiscordApi('t', f.impl)

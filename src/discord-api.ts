@@ -29,6 +29,8 @@ export type DiscordApi = {
   sendMessage(channelId: string, text: string): Promise<{ id: string }>
   /** Public thread in a text channel, started from a message when `fromMessageId` is given. */
   createThread(channelId: string, name: string, fromMessageId?: string): Promise<{ id: string; name: string }>
+  /** Name of a channel or thread. */
+  getChannelName(channelId: string): Promise<string>
   /** Display name of a user: global name, else username. */
   getUserName(userId: string): Promise<string>
 }
@@ -233,6 +235,11 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
             needs,
           })
       return { id: th.id, name: th.name }
+    },
+
+    async getChannelName(channelId) {
+      const ch = await request<{ name?: string }>('GET', `/channels/${channelId}`, { needs: 'View Channels' })
+      return ch.name ?? channelId
     },
 
     async getUserName(userId) {

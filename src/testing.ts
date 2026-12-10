@@ -51,7 +51,13 @@ export function fakeChat(names: Record<string, string> = {}) {
   return { chat, posted }
 }
 
-export function fakeRunner(hooks: Partial<{ headless: (o: HeadlessOpts) => void | Promise<void>; fork: (o: ForkOpts) => { sessionId: string; jobId: string; cwd: string } }> = {}) {
+export function fakeRunner(
+  hooks: Partial<{
+    headless: (o: HeadlessOpts) => void | Promise<void>
+    fork: (o: ForkOpts) => { sessionId: string; jobId: string; cwd: string }
+    restart: (o: RestartOpts) => { sessionId: string; jobId: string }
+  }> = {},
+) {
   const calls: { fn: string; opts: unknown }[] = []
   const runner: Runner = {
     async headless(o) {
@@ -64,6 +70,7 @@ export function fakeRunner(hooks: Partial<{ headless: (o: HeadlessOpts) => void 
     },
     async restart(o: RestartOpts) {
       calls.push({ fn: 'restart', opts: o })
+      return hooks.restart?.(o) ?? { sessionId: o.sessionId, jobId: o.jobId }
     },
     async remove(jobId) {
       calls.push({ fn: 'remove', opts: jobId })
@@ -116,6 +123,9 @@ export function fakeApi(members: Member[] = []) {
     async createThread(channelId, name, from) {
       rec('createThread', [channelId, name, from])
       return { id: 'TH1', name }
+    },
+    async getChannelName(channelId) {
+      return channelId === 'TH1' ? 'fix' : 'site'
     },
     async getUserName() {
       return 'Alara'

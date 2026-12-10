@@ -175,6 +175,30 @@ describe('set and list', () => {
     expect(t.runs[0]).toMatchObject({ fn: 'restart', opts: { jobId: 'job00001', sessionId: SID, mode: 'plan' } })
   })
 
+  test('set: a restart under a new session id is written to the record', async () => {
+    const t = setup({ env: { CLAUDE_CODE_SESSION_ID: SID } })
+    t.reg.put(record('docs', { claudeSessionId: SID }))
+    claude.live({ pid: 9, sessionId: SID, kind: 'bg', jobId: 'job00001', cwd: '/work/docs', name: 'docs' })
+    const { runner } = fakeRunner({ restart: () => ({ sessionId: 'NEW-SID', jobId: 'job00002' }) })
+    const lines: string[] = []
+    const code = await runCli(['set', 'effort', 'high'], {
+      home, claudeHome: claude.root, env: { CLAUDE_CODE_SESSION_ID: SID }, out: (l) => lines.push(l), makeApi: () => fakeApi().api, runner, isAlive: () => true,
+    })
+    expect(code).toBe(0)
+    expect(t.reg.get('docs')!.claudeSessionId).toBe('NEW-SID')
+    expect(lines.join('\n')).toContain('came back as session NEW-SID')
+  })
+
+  test('prime sends the rules to the session it runs in', async () => {
+    claude.write(SID, [entry.reply('x')])
+    const t = setup({ env: { CLAUDE_CODE_SESSION_ID: SID } })
+    t.reg.put(record('docs', { claudeSessionId: SID, channelId: 'CH1' }))
+    expect(await t.run('prime')).toBe(0)
+    expect(t.runs.map((r) => r.fn)).toEqual(['headless'])
+    expect((t.runs[0].opts as any).prompt).toContain('only the owner can ask for that')
+    expect(t.lines.at(-1)).toContain('Sent the current rules to docs')
+  })
+
   test('set on a desktop or stopped session only saves', async () => {
     const t = setup({ env: { CLAUDE_CODE_SESSION_ID: SID } })
     t.reg.put(record('docs', { claudeSessionId: SID }))
