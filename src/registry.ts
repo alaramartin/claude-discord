@@ -58,6 +58,8 @@ export type Config = {
   /** How far back a #feedback sweep reads. Defaults 200 messages and 30 days. */
   sweepMessages?: number
   sweepDays?: number
+  /** Messages missed while the bridge was not connected and older than this are asked about first. Default 5. */
+  catchUpAskAfterMinutes?: number
 }
 
 /**

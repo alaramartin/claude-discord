@@ -22,15 +22,24 @@ export type ListedMessage = {
   reactions: { emoji: string; me: boolean }[]
   /** Set when the message is a Discord reply. */
   replyTo?: string
+  /** One of Discord's own notices (thread created, pin, join, ...) rather than a person's message. */
+  isSystem?: boolean
+  attachments?: { name: string; type?: string | null; size: number; url: string }[]
+  /** Names of the users the message mentions, by id. */
+  mentions?: Record<string, string>
 }
 
 type RawMessage = {
   id: string
+  type?: number
   author: { id: string; username: string; global_name?: string | null; bot?: boolean }
+  member?: { nick?: string | null }
   content: string
   timestamp: string
   reactions?: { emoji: { name: string | null; id: string | null }; me: boolean }[]
   message_reference?: { message_id?: string }
+  attachments?: { filename: string; content_type?: string; size: number; url: string }[]
+  mentions?: { id: string; username: string; global_name?: string | null }[]
 }
 
 function listed(m: RawMessage): ListedMessage {
@@ -44,6 +53,10 @@ function listed(m: RawMessage): ListedMessage {
     reactions: (m.reactions ?? []).map((r) => ({ emoji: r.emoji.id ? `${r.emoji.name}:${r.emoji.id}` : (r.emoji.name ?? ''), me: r.me })),
   }
   if (m.message_reference?.message_id) out.replyTo = m.message_reference.message_id
+  // Types 0 (default) and 19 (reply) are written by people; the rest are notices.
+  if (m.type !== undefined && m.type !== 0 && m.type !== 19) out.isSystem = true
+  if (m.attachments?.length) out.attachments = m.attachments.map((a) => ({ name: a.filename, type: a.content_type ?? null, size: a.size, url: a.url }))
+  if (m.mentions?.length) out.mentions = Object.fromEntries(m.mentions.map((u) => [u.id, u.global_name || u.username]))
   return out
 }
 
@@ -79,6 +92,8 @@ export type DiscordApi = {
   getMessage(channelId: string, messageId: string): Promise<ListedMessage>
   /** Messages newest first: before a message, or after one (then oldest first), at most 100. */
   listMessages(channelId: string, opts: { before?: string; after?: string; limit?: number }): Promise<ListedMessage[]>
+  /** Active threads in a server, with their parent channels. */
+  activeThreads(guildId: string): Promise<{ id: string; parentId: string }[]>
   /** Ids of the users who reacted with this emoji. */
   reactionUsers(channelId: string, messageId: string, emoji: string): Promise<string[]>
   /**
@@ -316,6 +331,11 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
       if (opts.after) q.set('after', opts.after)
       const raw = await request<RawMessage[]>('GET', `/channels/${channelId}/messages?${q}`, { needs: 'Read Message History' })
       return raw.map(listed)
+    },
+
+    async activeThreads(guildId) {
+      const r = await request<{ threads: { id: string; parent_id: string }[] }>('GET', `/guilds/${guildId}/threads/active`, { needs: 'View Channels' })
+      return r.threads.map((t) => ({ id: t.id, parentId: t.parent_id }))
     },
 
     async reactionUsers(channelId, messageId, emoji) {

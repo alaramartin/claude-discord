@@ -140,6 +140,19 @@ Claude is told to ask rather than guess. A question arrives as a message in the 
 
 For people posting there: write bug reports and suggestions for the project in `#feedback`, one per message. The owner reads them and picks some to work on. A 🟨 or 🟦 from the bot on your message means it was picked up, 🇵 🇷 that a pull request is open for it, and ✅ that the change was merged.
 
+### Messages sent while the laptop is unreachable
+
+Discord does not resend messages the bridge missed, so the bridge remembers, for every linked channel and thread, the last message it handled, and reads what came after whenever it connects again (start, wake, reconnect, and every five minutes).
+
+In a project channel or one of its threads:
+
+- A message less than five minutes old is handled as if it had just arrived. That covers a bridge restart. `catchUpAskAfterMinutes` in `config.json` changes the five.
+- Older messages get ⏸️, and the bot asks once per chat, as a reply to the oldest one, whether Claude should start on them. It mentions the people who wrote them, so they know, and you, because only you answer. Reply `yes` or `no`, or pick by number when there are several (`yes 2`, `no 1,3`). On `yes` they go to Claude in their original order with a note of when they were sent; on `no` they get ⏭️. Until you answer, nothing happens and nothing expires. Other messages in the chat meanwhile are handled as usual.
+- If you cut the project off while away, that is applied first: what was sent before it gets ⏭️, and what came after it is ignored, as it would have been live. A `reconnect to claude` after it counts too. Old `/status`, `/mode`, `/model` and `/effort` commands are skipped with ⏭️.
+- A cut-off project is not caught up; when it is turned back on, it starts from that moment.
+
+`#ideas` and `#feedback` catch up on their own, as described below: an idea or a 👍 sent while away is picked up without a question.
+
 ### When the laptop is closed
 
 Discord holds everything. When the bridge comes back (login, wake, reconnect), it reads what it missed: recent `#feedback` messages with your 👍, `#ideas` messages it has not seen, and the state of open pull requests. Messages without your 👍 stay untouched, tasks already started are not started again, and open pull requests are checked every ten minutes until they are merged or closed. After a merge the task's session and worktree are removed.

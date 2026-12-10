@@ -130,6 +130,25 @@ describe('status reactions and one message at a time', () => {
     expect(t.posted.map((p) => p.text)).toEqual(['**Alara (on their computer):** long local job', 'local job done', 'reply 0', 'reply 1', 'reply 2'])
   })
 
+  test('between turns while background work keeps the session busy: delivered once things are still', async () => {
+    const t = setup({ live: true })
+    await t.bridge.poll()
+    home.append(SID, [entry.prompt('start a background job'), entry.reply('started it'), entry.turnEnd()])
+    await t.bridge.poll()
+    const busySince = (at: number) =>
+      home.live({ pid: 4242, sessionId: SID, cwd: '/work/demo', status: 'busy', statusUpdatedAt: at, entrypoint: 'claude-desktop', messagingSocketPath: '/tmp/none.sock' })
+    busySince(t.at())
+    const m = msg({ content: 'next thing' })
+    await t.bridge.handleMessage(m)
+    await t.tick()
+    expect(t.injected).toEqual([])
+    expect(t.reactions.get(m.id)).toEqual([Y])
+    t.advance(6000)
+    await t.tick()
+    expect(t.injected.map((i) => i.text)).toEqual(['[Discord #proj · Alara (owner)] next thing'])
+    expect(t.reactions.get(m.id)).toEqual([B])
+  })
+
   test('a message folded into a turn that started at the same moment is sent again on its own, with a note', async () => {
     const t = setup({ live: true, inject: 'fold-once' })
     await t.bridge.poll()

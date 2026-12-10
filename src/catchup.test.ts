@@ -1,0 +1,249 @@
+import { beforeEach, describe, expect, test } from 'bun:test'
+import { join } from 'path'
+import { classifyBacklog, createCatchUp, parseAnswer, PAUSED_MARK, questionMentions, questionText, SKIPPED_MARK, snowflakeAt, type BacklogItem } from './catchup'
+import { openRegistry, type Registry } from './registry'
+import type { ChatMessage } from './bridge'
+import { fakeApi, fakeChat, record, tempDir } from './testing'
+
+const OWNER = 'OWNER'
+const G = 'G'
+const MIN = 60_000
+
+describe('pure decisions', () => {
+  const now = 100 * MIN
+  const item = (ts: number, route: BacklogItem['route'], authorId = 'A'): BacklogItem => ({ id: String(ts), ts, authorId, route })
+  const deliver = { deliverTo: 'p' }
+  const cut = { control: { kind: 'cutoff' as const }, session: 'p' }
+  const reconnect = { control: { kind: 'reconnect' as const }, session: 'p' }
+  const status = { control: { kind: 'status' as const }, session: 'p' }
+
+  test('young messages pass, old ones are asked about; old control commands are skipped', () => {
+    expect(classifyBacklog([], { now, askAfterMs: 5 * MIN })).toEqual([])
+    expect(classifyBacklog([item(now - MIN, deliver), item(now - 10 * MIN, deliver), item(now - MIN, status), item(now - 10 * MIN, status), item(now - 50 * MIN, { drop: 'not a member' })], { now, askAfterMs: 5 * MIN })).toEqual([
+      'pass', 'ask', 'pass', 'skip-mark', 'skip-silent',
+    ])
+  })
+
+  test('a cut-off in the backlog: applied whatever its age; earlier skipped, later dropped until a reconnect', () => {
+    const items = [item(now - 90 * MIN, deliver), item(now - 80 * MIN, cut), item(now - 70 * MIN, deliver), item(now - 60 * MIN, status), item(now - 50 * MIN, reconnect), item(now - 40 * MIN, deliver), item(now - MIN, deliver)]
+    expect(classifyBacklog(items, { now, askAfterMs: 5 * MIN })).toEqual(['skip-mark', 'pass', 'skip-silent', 'skip-silent', 'pass', 'ask', 'pass'])
+  })
+
+  test('answers', () => {
+    expect(parseAnswer('yes')).toEqual({ yes: true, picks: null })
+    expect(parseAnswer(' No. ')).toEqual({ yes: false, picks: null })
+    expect(parseAnswer('yes 2')).toEqual({ yes: true, picks: [2] })
+    expect(parseAnswer('no 1,3')).toEqual({ yes: false, picks: [1, 3] })
+    expect(parseAnswer('n 1, 3')).toEqual({ yes: false, picks: [1, 3] })
+    for (const t of ['yes please do it', 'yesterday', 'not now', 'maybe']) expect(parseAnswer(t)).toBeNull()
+  })
+
+  test('question text', () => {
+    const w = (id: string, authorId: string, content: string) => ({ id, chatId: 'C', parentId: null, authorId, authorName: authorId, content, attachments: [], timestamp: '' })
+    expect(questionText([w('1', 'A', 'fix it')], 'O')).toBe(
+      '<@A> The laptop was unreachable when this message arrived; it is reachable now. <@O>, should Claude start on it? Answer yes or no.',
+    )
+    expect(questionText([w('1', 'O', 'mine')], 'O')).toBe(
+      'The laptop was unreachable when this message arrived; it is reachable now. <@O>, should Claude start on it? Answer yes or no.',
+    )
+    expect(questionText([w('1', 'A', 'fix the header\nand more'), w('2', 'B', 'run the tests'), w('3', 'A', '')], 'O')).toBe(
+      '<@A> <@B> The laptop was unreachable when these messages arrived; it is reachable now. <@O>, should Claude start on them?\n1. > fix the header\n2. > run the tests\n3. > (attachment)\nAnswer yes or no for all of them, or pick some: yes 2, no 1,3.',
+    )
+    expect(questionMentions([w('1', 'A', ''), w('2', 'A', '')], 'O')).toEqual(['A', 'O'])
+  })
+})
+
+describe('catch-up', () => {
+  let reg: Registry
+  let clock: number
+  beforeEach(() => {
+    reg = openRegistry(join(tempDir('cd-catch-'), 'home'))
+    reg.writeConfig({ guildId: G, ownerId: OWNER })
+    clock = Date.parse('2026-12-10T10:00:00Z')
+    reg.put(record('proj', { channelId: 'C1', members: ['ANA', 'BEN'], createdAt: new Date(clock - 24 * 60 * MIN).toISOString() }))
+    reg.put(record('proj--fix', { kind: 'thread', parent: 'proj', channelId: 'C1', threadId: 'T1' }))
+  })
+
+  let seq = 0
+  function setup() {
+    const fake = fakeApi()
+    const { chat, reactions } = fakeChat()
+    const delivered: ChatMessage[] = []
+    const make = () =>
+      createCatchUp({ registry: reg, api: fake.api, chat, deliver: async (m) => void delivered.push(m), log: () => {}, now: () => clock })
+    const say = (chatId: string, authorId: string, content: string, minutesAgo: number, extra: object = {}) => {
+      const ts = clock - minutesAgo * MIN
+      const id = (BigInt(snowflakeAt(ts)) + BigInt(++seq)).toString()
+      fake.post(chatId, { id, authorId, authorName: authorId, authorIsBot: authorId === 'BOT', content, timestamp: new Date(ts).toISOString(), ...extra })
+      return id
+    }
+    const live = (chatId: string, authorId: string, content: string, extra: Partial<ChatMessage> = {}): ChatMessage => ({
+      id: (BigInt(snowflakeAt(clock)) + BigInt(++seq)).toString(), chatId, parentId: chatId === 'T1' ? 'C1' : null, guildId: G, authorId, authorIsBot: false, authorName: authorId, content, attachments: [], ...extra,
+    })
+    const questions = () => fake.calls.filter((c) => c.fn === 'sendMessage')
+    return { ...fake, chat, reactions, delivered, make, say, live, questions }
+  }
+
+  /** A catch-up that has already run once (watermarks at "now"), then time passes. */
+  async function started(t: ReturnType<typeof setup>) {
+    const c = t.make()
+    await c.sweep()
+    clock += 60 * MIN
+    return c
+  }
+
+  test('the first run only sets watermarks; nothing missed means nothing happens', async () => {
+    const t = setup()
+    t.say('C1', 'ANA', 'old message from before', 30)
+    const c = t.make()
+    await c.sweep()
+    await c.sweep()
+    expect(t.delivered).toEqual([])
+    expect(t.questions()).toEqual([])
+  })
+
+  test('a young message is delivered as if it had just arrived; an old one is asked about once', async () => {
+    const t = setup()
+    const c = await started(t)
+    const old = t.say('C1', 'ANA', 'please check the build', 40)
+    const young = t.say('C1', 'BEN', 'and the tests', 2)
+    await c.sweep()
+    expect(t.delivered.map((m) => m.id)).toEqual([young])
+    expect(t.reactions.get(old)).toEqual([PAUSED_MARK])
+    const q = t.questions()
+    expect(q.length).toBe(1)
+    expect(q[0].args).toEqual([
+      'C1',
+      '<@ANA> The laptop was unreachable when this message arrived; it is reachable now. <@OWNER>, should Claude start on it? Answer yes or no.',
+      { mentionUserIds: ['ANA', OWNER], replyTo: old },
+    ])
+    await c.sweep()
+    expect(t.questions().length).toBe(1)
+    // A restarted bridge does not ask again either.
+    await t.make().sweep()
+    expect(t.questions().length).toBe(1)
+  })
+
+  test("the owner's yes delivers in order with a note; the answer itself is not delivered; the author cannot answer", async () => {
+    const t = setup()
+    const c = await started(t)
+    const a = t.say('C1', 'ANA', 'first thing', 50)
+    const b = t.say('C1', 'ANA', 'second thing', 40)
+    await c.sweep()
+    expect(await c.onLive(t.live('C1', 'ANA', 'yes'))).toBe(false)
+    expect(t.delivered).toEqual([])
+    expect(await c.onLive(t.live('C1', OWNER, 'yes'))).toBe(true)
+    expect(t.delivered.map((m) => m.id)).toEqual([a, b])
+    expect(t.delivered[0].content).toStartWith('(sent ')
+    expect(t.delivered[0].content).toContain('while the laptop was unreachable; it may be out of date) first thing')
+    expect(t.reactions.get(a)).toEqual([])
+    expect(c.waiting()).toEqual([])
+  })
+
+  test('subsets from the owner; anyone else is ordinary chat', async () => {
+    const t = setup()
+    const c = await started(t)
+    const a = t.say('C1', 'ANA', 'one', 50)
+    const b = t.say('C1', 'BEN', 'two', 45)
+    const d = t.say('C1', 'ANA', 'three', 40)
+    await c.sweep()
+    expect(String(t.questions()[0].args[1])).toStartWith('<@ANA> <@BEN> ')
+    expect(await c.onLive(t.live('C1', 'BEN', 'no 1'))).toBe(false)
+    expect(await c.onLive(t.live('C1', 'ANA', 'yes 3'))).toBe(false)
+    expect(await c.onLive(t.live('C1', 'CAT', 'yes'))).toBe(false)
+    expect(await c.onLive(t.live('C1', OWNER, 'yes 3'))).toBe(true)
+    expect(t.delivered.map((m) => m.id)).toEqual([d])
+    // The owner says no to the rest, as a reply to the question.
+    const qid = t.questions()[0].args && (await c.waiting())[0].questionId!
+    expect(await c.onLive(t.live('C1', OWNER, 'no', { replyTo: qid }))).toBe(true)
+    expect(t.reactions.get(a)).toEqual([SKIPPED_MARK])
+    expect(t.reactions.get(b)).toEqual([SKIPPED_MARK])
+    expect(c.waiting()).toEqual([])
+    // A plain "yes" with no question open is ordinary chat.
+    expect(await c.onLive(t.live('C1', OWNER, 'yes'))).toBe(false)
+  })
+
+  test('an answer after a bridge restart, and one sent while the laptop was away again', async () => {
+    const t = setup()
+    const c = await started(t)
+    const a = t.say('C1', 'ANA', 'do this', 50)
+    await c.sweep()
+    const again = t.make()
+    again.sweepSoon()
+    t.say('C1', OWNER, 'yes', 10)
+    await again.sweep()
+    expect(t.delivered.map((m) => m.id)).toEqual([a])
+    expect(t.questions().length).toBe(1)
+  })
+
+  test('an ordinary message while a question is open is delivered normally', async () => {
+    const t = setup()
+    const c = await started(t)
+    t.say('C1', 'ANA', 'old', 50)
+    await c.sweep()
+    expect(await c.onLive(t.live('C1', 'ANA', 'also, what is the status?'))).toBe(false)
+    expect(c.waiting().length).toBe(1)
+  })
+
+  test('a cut-off in the backlog is applied and nothing around it is asked about', async () => {
+    const t = setup()
+    const c = await started(t)
+    const before = t.say('C1', 'ANA', 'old request', 50)
+    const cut = t.say('T1', OWNER, 'cut off from claude', 45)
+    t.say('C1', 'ANA', 'after the cut', 40)
+    await c.sweep()
+    expect(t.delivered.map((m) => m.id)).toEqual([cut])
+    expect(t.reactions.get(before)).toEqual([SKIPPED_MARK])
+    expect(t.questions()).toEqual([])
+  })
+
+  test('thread backlog goes to the thread, with its parent channel', async () => {
+    const t = setup()
+    const c = await started(t)
+    const m = t.say('T1', 'ANA', 'in the branch', 1)
+    t.threads.push({ id: 'T9', parentId: 'C1' })
+    const loose = t.say('T9', 'ANA', 'in a thread without a session', 1)
+    await c.sweep()
+    expect(t.delivered.map((x) => [x.id, x.chatId, x.parentId])).toEqual([[m, 'T1', 'C1']])
+    // A thread first seen now starts from the present.
+    void loose
+  })
+
+  test('no double handling between the sweep and live events', async () => {
+    const t = setup()
+    const c = await started(t)
+    const m = t.say('C1', 'ANA', 'hello', 1)
+    await c.sweep()
+    expect(await c.onLive({ ...t.live('C1', 'ANA', 'hello'), id: m })).toBe(true)
+    // Live before the sweep after a reconnect: the sweep skips it, and still reads what came before it.
+    c.sweepSoon()
+    const missed = t.say('C1', 'BEN', 'sent while disconnected', 1)
+    const liveId = t.say('C1', 'ANA', 'sent just after reconnecting', 0)
+    expect(await c.onLive({ ...t.live('C1', 'ANA', 'sent just after reconnecting'), id: liveId })).toBe(false)
+    await c.sweep()
+    expect(t.delivered.map((x) => x.id)).toEqual([m, missed])
+  })
+
+  test('a paused project is not caught up, and starts from the present when turned back on', async () => {
+    const t = setup()
+    const c = await started(t)
+    reg.update('proj', { paused: true })
+    t.say('C1', 'ANA', 'while paused', 30)
+    await c.sweep()
+    reg.update('proj', { paused: false })
+    await c.sweep()
+    expect(t.delivered).toEqual([])
+    expect(t.questions()).toEqual([])
+  })
+
+  test('a channel linked after the first run starts at its link time', async () => {
+    const t = setup()
+    const c = await started(t)
+    reg.put(record('late', { channelId: 'C2', createdAt: new Date(clock - 10 * MIN).toISOString() }))
+    t.say('C2', 'BOT', 'history posted by link', 12)
+    t.say('C2', OWNER, 'before the link', 11)
+    const after = t.say('C2', OWNER, 'right after linking', 3)
+    await c.sweep()
+    expect(t.delivered.map((x) => x.id)).toEqual([after])
+  })
+})

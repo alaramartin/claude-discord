@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { join } from 'path'
 import { appendFileSync, mkdirSync, renameSync } from 'fs'
-import { cleanName, createBridge, formatInbound, loggedChat, neutralise, WAITING_NOTICE, type ChatMessage } from './bridge'
+import { cleanName, createBridge, formatInbound, loggedChat, neutralise, sessionFree, WAITING_NOTICE, type ChatMessage } from './bridge'
 import { openRegistry, type Registry } from './registry'
 import { entry, fakeChat, fakeClaudeHome, fakeRunner, record, tempDir } from './testing'
 import { ALREADY_CONNECTED, CUT_OFF_CONFIRMATION, NOT_OWNER, RECONNECTED } from './control'
@@ -76,6 +76,25 @@ function setup(opts: { live?: boolean; status?: string; kind?: string; entrypoin
   })
   return { bridge, posted, calls, injected, headlessOrder }
 }
+
+describe('when a session can take a message', () => {
+  const base = { turnOpen: false, headless: false, now: 100_000, settleMs: 5000 }
+  test('idle or gone: yes; a turn in progress or a permission prompt: no', () => {
+    expect(sessionFree({ ...base, status: 'idle' })).toBe(true)
+    expect(sessionFree({ ...base, status: null })).toBe(true)
+    expect(sessionFree({ ...base, status: 'idle', turnOpen: true })).toBe(false)
+    expect(sessionFree({ ...base, status: null, headless: true })).toBe(false)
+    expect(sessionFree({ ...base, status: 'waiting', statusSince: 0 })).toBe(false)
+  })
+  test('busy between turns because background work runs: yes once status and transcript have been still', () => {
+    expect(sessionFree({ ...base, status: 'busy', statusSince: 10_000, lastGrowth: 20_000 })).toBe(true)
+    // Status just changed: a turn the owner just typed may not be in the transcript yet.
+    expect(sessionFree({ ...base, status: 'busy', statusSince: 98_000, lastGrowth: 20_000 })).toBe(false)
+    // The transcript just grew.
+    expect(sessionFree({ ...base, status: 'busy', statusSince: 10_000, lastGrowth: 97_000 })).toBe(false)
+    expect(sessionFree({ ...base, status: 'busy', statusSince: 10_000, lastGrowth: 20_000, turnOpen: true })).toBe(false)
+  })
+})
 
 describe('inbound', () => {
   test('format', () => {

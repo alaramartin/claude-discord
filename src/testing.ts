@@ -130,6 +130,8 @@ export function fakeApi(members: Member[] = [], failThreadMembers = false) {
   let threadN = 0
   /** Messages per channel, oldest first, for listMessages and getMessage. */
   const history = new Map<string, ListedMessage[]>()
+  /** Active threads the server reports. */
+  const threads: { id: string; parentId: string }[] = []
   /** Users who reacted, by "messageId emoji". */
   const reactors = new Map<string, string[]>()
   const say = (channelId: string, m: Partial<ListedMessage> & { id: string }) => {
@@ -166,6 +168,9 @@ export function fakeApi(members: Member[] = [], failThreadMembers = false) {
       if (opts.after) return all.filter((m) => compareIds(m.id, opts.after!) > 0).slice(0, limit)
       const older = opts.before ? all.filter((m) => compareIds(m.id, opts.before!) < 0) : all
       return older.slice(-limit).reverse()
+    },
+    async activeThreads() {
+      return [...threads]
     },
     async reactionUsers(_channelId, messageId, emoji) {
       return reactors.get(`${messageId} ${emoji}`) ?? []
@@ -224,7 +229,7 @@ export function fakeApi(members: Member[] = [], failThreadMembers = false) {
     const m = history.get(channelId)?.find((x) => x.id === messageId)
     if (m && !m.reactions.some((r) => r.emoji === emoji)) m.reactions.push({ emoji, me: userIds.includes('BOT') })
   }
-  return { api, calls, post, react, history }
+  return { api, calls, post, react, history, threads }
 }
 
 export function record(name: string, extra: Partial<SessionRecord> = {}): SessionRecord {

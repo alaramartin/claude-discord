@@ -77,6 +77,8 @@ export type BridgeDeps = {
   idleEndMs?: number
   /** Called when a session's turn ends. */
   onTurnEnd?: (session: string) => void
+  /** How long a busy session must look still before a message goes in between its turns. */
+  settleMs?: number
   /** How long to wait for a delivered message to show up in the transcript. */
   deliveryTimeoutMs?: number
   /** Poll interval while waiting for a session to leave the "waiting" state, or for delivery. */
@@ -141,6 +143,35 @@ export async function postChunked(chat: ChatPort, chatId: string, text: string):
   for (const part of chunk(text, MAX_CHUNK_LIMIT, 'newline')) await chat.send(chatId, part)
 }
 
+/** How long a session with background work must look still before a message goes in between turns. */
+export const SETTLE_MS = 5000
+
+/**
+ * Whether a session can take a new message as a turn of its own.
+ * - Never while a turn is open by the transcript (or a headless turn runs).
+ * - Not while a permission prompt is open (status "waiting").
+ * - Gone or "idle": yes.
+ * - "busy" with no open turn happens between turns when background tasks or agents still run; such a
+ *   session takes new turns. It counts as free once its status and transcript have been still for a
+ *   moment, which covers a turn just typed whose first entry is not written yet. A message that still
+ *   lands in a starting turn is caught by the fold check and sent again.
+ */
+export function sessionFree(o: {
+  turnOpen: boolean
+  headless: boolean
+  status: string | null | undefined
+  statusSince?: number
+  lastGrowth?: number
+  now: number
+  settleMs: number
+}): boolean {
+  if (o.turnOpen || o.headless) return false
+  if (o.status === null || o.status === undefined || o.status === 'idle') return true
+  if (o.status === 'waiting') return false
+  const still = (t?: number) => t === undefined || o.now - t >= o.settleMs
+  return still(o.statusSince) && still(o.lastGrowth)
+}
+
 export function createBridge(deps: BridgeDeps) {
   const { registry, claudeHome, runner } = deps
   const chat = loggedChat(deps.chat, deps.log ?? (() => {}), (chatId) => {
@@ -161,6 +192,9 @@ export function createBridge(deps: BridgeDeps) {
   const settled = new Set<string>()
 
   const queues = new Map<string, Promise<void>>()
+  /** When each record's transcript last grew, ms. */
+  const lastGrowth = new Map<string, number>()
+  const settleMs = deps.settleMs ?? SETTLE_MS
   /** One tailer per record, with the session id whose transcript it reads. */
   const tailers = new Map<string, { tailer: Tailer; sessionId: string; /** Poll count when the path was last looked up. */ checked: number }>()
   let pollCount = 0
@@ -182,8 +216,15 @@ export function createBridge(deps: BridgeDeps) {
 
   /** True while the session can take a new message: no turn in progress and, when it runs, idle. */
   function free(rec: SessionRecord, proc: LiveSession | null): boolean {
-    if (activity.current(rec.name) || headlessRunning.has(rec.name)) return false
-    return !proc || proc.status === 'idle'
+    return sessionFree({
+      turnOpen: !!activity.current(rec.name),
+      headless: headlessRunning.has(rec.name),
+      status: proc ? proc.status : null,
+      statusSince: proc?.statusUpdatedAt,
+      lastGrowth: lastGrowth.get(rec.name),
+      now: now(),
+      settleMs,
+    })
   }
 
   /**
@@ -377,6 +418,7 @@ export function createBridge(deps: BridgeDeps) {
   async function drain(rec: SessionRecord, t: Tailer, records: SessionRecord[]): Promise<void> {
     const entries = t.poll()
     if (entries.length === 0) return
+    lastGrowth.set(rec.name, now())
     const paused = isPaused(rec, records)
     const chatFor = (origin: 'local' | 'discord') => (origin === 'local' ? mainChat(rec) : (replyChat.get(rec.name) ?? mainChat(rec)))
     let last: string | null = null

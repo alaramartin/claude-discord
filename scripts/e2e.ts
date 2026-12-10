@@ -17,6 +17,7 @@ import { openRegistry } from '../src/registry'
 import { createRunner } from '../src/runner'
 import { claudeHome, findTranscript, readEntries } from '../src/transcript'
 import { createTaskEngine, type TaskEngine } from '../src/task-engine'
+import { createCatchUp, snowflakeAt } from '../src/catchup'
 import { openTasks } from '../src/tasks'
 import { createGitHub, type GitHub } from '../src/github'
 import { run } from '../src/runner'
@@ -64,11 +65,12 @@ async function main() {
   started.push(main)
   log(`session ${main.sessionId} (job ${main.id})`)
   await waitFor('the session to go idle', () => findLive(claude, main.sessionId)?.status === 'idle', 90_000)
+  await waitFor('the session transcript', () => findTranscript(claude, main.sessionId), 30_000)
 
   const reg = openRegistry(join(tempDir('cd-e2e-'), 'home'))
   const config = { guildId: 'G', ownerId: 'OWNER' }
   reg.writeConfig(config)
-  const { api, post } = fakeApi()
+  const { api, post, calls: apiCalls } = fakeApi()
   const rec = await linkSession(
     { registry: reg, claudeHome: claude, api, runner, out: (l) => log(`link: ${l}`), postDelayMs: 0 },
     { config, sessionId: main.sessionId, name: NAME },
@@ -109,6 +111,27 @@ async function main() {
   await bridge.idle()
   await checkSquares(m1.id, ['🟨', '🟦', '🟩'])
 
+  log('1c. a turn that ends while a background task keeps running: the next message is still its own turn')
+  const nc = posted.length
+  await bridge.handleMessage(msg('Use the Bash tool with run_in_background set to true to start: sleep 120. Do not wait for it. Then reply with exactly: started'))
+  await waitPost('the reply after starting the background task', (p) => posted.indexOf(p) >= nc && /started/i.test(p.text))
+  await bridge.idle()
+  await sleep(6000)
+  const reg1 = findLive(claude, main.sessionId)
+  log(`registry between turns, background task running: status=${reg1?.status} statusUpdatedAt=${reg1?.statusUpdatedAt ? `${Math.round((Date.now() - reg1.statusUpdatedAt) / 1000)}s ago` : '-'}; the "idle only" rule would ${reg1?.status === 'idle' ? 'deliver' : 'hold'} a message now`)
+  const mc = msg('Reply with exactly the word: pong')
+  const nd = posted.length
+  const tc = Date.now()
+  await bridge.handleMessage(mc)
+  await waitPost('the answer while the background task runs', (p) => posted.indexOf(p) >= nd && /pong/i.test(p.text))
+  await bridge.idle()
+  const entries1c = readEntries(findTranscript(claude, main.sessionId)!)
+  const ownTurns = entries1c.filter((e) => e.type === 'user' && e.origin?.kind === 'peer' && String(e.message?.content).includes('pong')).length
+  const folds1c = entries1c.filter((e) => e.type === 'queue-operation' && e.operation === 'remove' && String(e.content).includes('pong')).length
+  log(`answered in ${((Date.now() - tc) / 1000).toFixed(1)}s while the sleep runs; own turns for it: ${ownTurns}; folded: ${folds1c}`)
+  if (ownTurns !== 1 || folds1c !== 0) throw new Error('the message did not get its own turn')
+  await checkSquares(mc.id, ['🟨', '🟦', '🟩'])
+
   log('1b. a long turn: progress message, and three messages sent during it each get their own turn afterwards')
   const nb = posted.length
   const mb = msg("Use the Bash tool once, with run_in_background false, to run: python3 -c 'import time; time.sleep(40)' && echo done. It is safe. Wait for it to finish in this turn, then reply with exactly: slept")
@@ -125,16 +148,17 @@ async function main() {
   const longRunning = reactions.get(mb.id)?.join('') === '🟦'
   log(`while the long turn ${longRunning ? 'runs' : 'had already ended (the model ran the wait in the background)'}: ${heldNow}`)
   if (longRunning && heldNow !== '🟨 🟨 🟨') throw new Error('messages sent during the turn were not held')
-  await waitPost('the reply after the long turn', (p) => posted.indexOf(p) >= nb && /\bslept\W*$/i.test(p.text))
+  // Haiku sometimes runs the wait in the background; then there is no long turn to check.
+  if (longRunning) await waitPost('the reply after the long turn', (p) => posted.indexOf(p) >= nb && /\bslept\W*$/i.test(p.text))
   for (const w of words) await waitPost(`the answer "${w}"`, (p) => posted.indexOf(p) >= nb && p.text.trim().toLowerCase().replace(/\W/g, '') === w)
   const order = words.map((w) => posted.findIndex((p, i) => i >= nb && p.text.trim().toLowerCase().replace(/\W/g, '') === w))
   if (!(order[0] < order[1] && order[1] < order[2])) throw new Error(`answers out of order: ${order}`)
   await bridge.idle()
   const progressMsgs = [...messages.values()].filter((m) => m.text.startsWith('⏳') || m.text.includes('without a reply'))
   for (const p of progressMsgs) log(`progress message (edits ${p.edits}, deleted ${!!p.deleted}): ${JSON.stringify(p.text)}`)
-  if (progressMsgs.length !== 1 || !progressMsgs[0].deleted) throw new Error(`expected one deleted progress message, got ${progressMsgs.length}`)
+  if (longRunning && (progressMsgs.length !== 1 || !progressMsgs[0].deleted)) throw new Error(`expected one deleted progress message, got ${progressMsgs.length}`)
   if (/sleep/.test(progressMsgs[0].text)) throw new Error('the progress message showed the command')
-  await checkSquares(mb.id, ['🟨', '🟦', '🟩'])
+  if (longRunning) await checkSquares(mb.id, ['🟨', '🟦', '🟩'])
   for (const m of during) await checkSquares(m.id, ['🟨', '🟦', '🟩'])
   const peerTurns = readEntries(findTranscript(claude, main.sessionId)!).filter((e) => e.type === 'user' && e.origin?.kind === 'peer').length
   const folded = readEntries(findTranscript(claude, main.sessionId)!).filter((e) => e.type === 'queue-operation' && e.operation === 'remove').length
@@ -238,6 +262,31 @@ async function main() {
   log(`note: state ${note?.state}, reactions ${(reactions.get(noteId) ?? []).join(' ')}`)
   if (note?.state !== 'noted') throw new Error('the note was acted on')
   clearInterval(tasksTimer)
+
+  log('5. catch-up: a message sent while the bridge was away, asked about once, delivered after "yes"')
+  let skew = 0
+  const catchUp = createCatchUp({ registry: reg, api, chat, deliver: (m) => bridge.handleMessage(m), log: (l) => log(l), now: () => Date.now() + skew })
+  await catchUp.sweep()
+  await sleep(20)
+  const awayId = snowflakeAt(Date.now())
+  post('CH1', { id: awayId, authorId: 'ANA', authorName: 'Ana', authorIsBot: false, content: 'What is 6 + 7? Answer with just the number.', timestamp: new Date().toISOString() })
+  // The bridge comes back half an hour later.
+  skew = 30 * 60_000
+  catchUp.sweepSoon()
+  await catchUp.sweep()
+  await catchUp.sweep()
+  const asks = apiCalls.filter((c) => c.fn === 'sendMessage' && String(c.args[1]).includes('The laptop was unreachable'))
+  log(`questions posted: ${asks.length}; text: ${JSON.stringify(asks[0]?.args[1])}; mentions: ${JSON.stringify((asks[0]?.args[2] as any)?.mentionUserIds)}`)
+  if (asks.length !== 1 || (asks[0].args[2] as any).mentionUserIds.join() !== 'ANA,OWNER') throw new Error('expected one question mentioning Ana and the owner')
+  log(`square on the waiting message: ${(reactions.get(awayId) ?? []).join(' ')}`)
+  const n5 = posted.length
+  const fromAna = await catchUp.onLive({ id: snowflakeAt(Date.now() + 1000), chatId: 'CH1', parentId: null, guildId: 'G', authorId: 'ANA', authorIsBot: false, authorName: 'Ana', content: 'yes', attachments: [] })
+  const fromOwner = await catchUp.onLive({ id: snowflakeAt(Date.now() + 2000), chatId: 'CH1', parentId: null, guildId: 'G', authorId: 'OWNER', authorIsBot: false, authorName: 'Alara', content: 'yes', attachments: [] })
+  log(`"yes" taken as the answer: from Ana ${fromAna}, from the owner ${fromOwner}`)
+  if (fromAna || !fromOwner) throw new Error('only the owner answers')
+  await waitPost('the answer to the caught-up message', (p) => posted.indexOf(p) >= n5 && /13/.test(p.text))
+  await bridge.idle()
+  log(`square on the caught-up message after its turn: ${(reactions.get(awayId) ?? []).join(' ')}`)
 
   clearInterval(timer)
   const echoed = posted.filter((p) => p.text.includes('(on their computer)') || p.text.startsWith('[Discord ') || p.text.startsWith('[claude-discord]'))

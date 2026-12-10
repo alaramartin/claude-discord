@@ -1,0 +1,387 @@
+/**
+ * Messages sent to linked chats while the bridge was not connected (laptop closed, asleep, offline).
+ * Discord does not replay them, so the bridge keeps, per chat, the id of the last message it handled
+ * and reads what came after when it connects again. Recent ones are delivered as if they had just
+ * arrived; older ones wait for their author (or the owner) to say yes or no.
+ */
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
+import { join } from 'path'
+import { randomBytes } from 'crypto'
+import type { ChatMessage, ChatPort } from './bridge'
+import type { DiscordApi, ListedMessage } from './discord-api'
+import { formatWhen } from './link'
+import { renderMentions } from './mentions'
+import { route, isPaused, type Route } from './routing'
+import { projectOf, type Config, type Registry, type SessionRecord } from './registry'
+import { compareIds } from './tasks'
+
+export const PAUSED_MARK = '⏸️'
+export const SKIPPED_MARK = '⏭️'
+export const DEFAULT_ASK_AFTER_MINUTES = 5
+
+/** The id Discord would give a message created at this time (ms). */
+export function snowflakeAt(ms: number): string {
+  return ((BigInt(Math.max(ms, 1420070400000)) - 1420070400000n) << 22n).toString()
+}
+
+export type BacklogItem = { id: string; ts: number; authorId: string; route: Route }
+export type BacklogAction = 'pass' | 'ask' | 'skip-mark' | 'skip-silent'
+
+/**
+ * What to do with each missed message of one project, oldest first (all its chats together).
+ * - A cut-off from the owner is applied whatever its age. Messages before it get ⏭️; messages after
+ *   it are dropped, as they would have been live, until a reconnect from the owner, which is applied
+ *   in order too.
+ * - Dropped messages (bots, strangers, notices) are skipped silently.
+ * - Other control commands run when recent and are skipped with ⏭️ when old.
+ * - Ordinary messages are passed on when recent and asked about when old.
+ */
+export function classifyBacklog(items: BacklogItem[], opts: { now: number; askAfterMs: number }): BacklogAction[] {
+  const isCut = (i: BacklogItem) => 'control' in i.route && i.route.control.kind === 'cutoff'
+  const isReconnect = (i: BacklogItem) => 'control' in i.route && i.route.control.kind === 'reconnect'
+  const firstCut = items.findIndex(isCut)
+  let paused = false
+  return items.map((i, k) => {
+    if (isCut(i)) {
+      paused = true
+      return 'pass'
+    }
+    if (paused) {
+      if (isReconnect(i)) {
+        paused = false
+        return 'pass'
+      }
+      return 'skip-silent'
+    }
+    if ('drop' in i.route) return 'skip-silent'
+    if (firstCut >= 0 && k < firstCut) return 'skip-mark'
+    const recent = opts.now - i.ts < opts.askAfterMs
+    if ('control' in i.route) return recent ? 'pass' : 'skip-mark'
+    return recent ? 'pass' : 'ask'
+  })
+}
+
+/** "yes", "no", "yes 2", "no 1,3" (y and n too). Picks are 1-based; null means all. */
+export function parseAnswer(text: string): { yes: boolean; picks: number[] | null } | null {
+  const m = /^\s*(yes|y|no|n)\b\s*([\d,\s]*?)\s*[.!]?\s*$/i.exec(text)
+  if (!m) return null
+  const picks = m[2]
+    .split(/[\s,]+/)
+    .filter(Boolean)
+    .map(Number)
+  return { yes: m[1].toLowerCase().startsWith('y'), picks: picks.length ? picks : null }
+}
+
+/** A message waiting for a decision. */
+export type Waiting = {
+  id: string
+  chatId: string
+  parentId: string | null
+  authorId: string
+  authorName: string
+  content: string
+  attachments: ChatMessage['attachments']
+  timestamp: string
+  /** The bot's question about it, and its number in that question's list. */
+  questionId?: string
+  n?: number
+}
+
+/** The people a question mentions: each author once, so they know it is waiting, and the owner, who decides. */
+export function questionMentions(items: Waiting[], ownerId: string): string[] {
+  return [...new Set([...items.map((i) => i.authorId), ownerId])]
+}
+
+/** The question the bot posts. Only the owner answers it. */
+export function questionText(items: Waiting[], ownerId: string): string {
+  const authors = [...new Set(items.map((i) => i.authorId))].filter((id) => id !== ownerId).map((id) => `<@${id}> `).join('')
+  if (items.length === 1) {
+    return `${authors}The laptop was unreachable when this message arrived; it is reachable now. <@${ownerId}>, should Claude start on it? Answer yes or no.`
+  }
+  const list = items.map((i, k) => `${k + 1}. > ${(i.content.split('\n')[0] || '(attachment)').slice(0, 80)}`).join('\n')
+  return `${authors}The laptop was unreachable when these messages arrived; it is reachable now. <@${ownerId}>, should Claude start on them?\n${list}\nAnswer yes or no for all of them, or pick some: yes 2, no 1,3.`
+}
+
+type State = { initialized: boolean; watermarks: Record<string, string>; waiting: Waiting[] }
+
+function openState(home: string) {
+  const path = join(home, 'catchup.json')
+  return {
+    load(): State {
+      try {
+        const s = JSON.parse(readFileSync(path, 'utf8')) as State
+        return { initialized: !!s.initialized, watermarks: s.watermarks ?? {}, waiting: s.waiting ?? [] }
+      } catch {
+        return { initialized: false, watermarks: {}, waiting: [] }
+      }
+    },
+    save(s: State): void {
+      mkdirSync(home, { recursive: true, mode: 0o700 })
+      const tmp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
+      writeFileSync(tmp, JSON.stringify(s, null, 2) + '\n', { mode: 0o600 })
+      renameSync(tmp, path)
+    },
+    exists: () => existsSync(path),
+  }
+}
+
+export type CatchUpDeps = {
+  registry: Registry
+  api: DiscordApi
+  chat: ChatPort
+  /** Hands a message to the bridge exactly as if it had just arrived. */
+  deliver: (m: ChatMessage) => Promise<void>
+  log: (line: string) => void
+  now?: () => number
+  sweepEveryMs?: number
+}
+
+type Chat = { chatId: string; parentId: string | null; project: SessionRecord; record?: SessionRecord }
+
+export function createCatchUp(deps: CatchUpDeps) {
+  const { registry, api, chat, log } = deps
+  const now = deps.now ?? Date.now
+  const store = openState(registry.home)
+  /** Message ids handled by this process, live or by a sweep. */
+  const handled = new Set<string>()
+  /**
+   * Chats swept since the last (re)connect. Until a chat is swept, live messages there do not move its
+   * watermark, so the sweep still reads what came before them.
+   */
+  const swept = new Set<string>()
+  let sweepWanted = true
+  let lastSweep = -Infinity
+  let sweeping = false
+  const fail = (what: string) => (err: unknown) => log(`catch-up: ${what}: ${err instanceof Error ? err.message : err}`)
+
+  /** Linked chats: project channels, threads with records, and given active threads of linked channels. */
+  function chats(records: SessionRecord[], active: { id: string; parentId: string }[]): Chat[] {
+    const out = new Map<string, Chat>()
+    for (const r of records) if (r.kind === 'project' && r.channelId) out.set(r.channelId, { chatId: r.channelId, parentId: null, project: r, record: r })
+    for (const r of records) {
+      if (r.kind !== 'thread' || !r.threadId) continue
+      const project = records.find((p) => p.kind === 'project' && p.name === projectOf(r)) ?? r
+      out.set(r.threadId, { chatId: r.threadId, parentId: r.channelId ?? null, project, record: r })
+    }
+    for (const t of active) {
+      if (out.has(t.id)) continue
+      const project = records.find((p) => p.kind === 'project' && p.channelId === t.parentId)
+      if (project) out.set(t.id, { chatId: t.id, parentId: t.parentId, project })
+    }
+    return [...out.values()]
+  }
+
+  function chatOf(m: { chatId: string; parentId: string | null }, records: SessionRecord[]): Chat | null {
+    const known = chats(records, m.parentId ? [{ id: m.chatId, parentId: m.parentId }] : [])
+    return known.find((c) => c.chatId === m.chatId) ?? null
+  }
+
+  const advance = (s: State, chatId: string, id: string) => {
+    const cur = s.watermarks[chatId]
+    if (!cur || compareIds(id, cur) > 0) s.watermarks[chatId] = id
+  }
+
+  function toChat(m: ListedMessage, c: Chat, guildId: string): ChatMessage {
+    return {
+      id: m.id,
+      chatId: c.chatId,
+      parentId: c.parentId,
+      guildId,
+      authorId: m.authorId,
+      authorIsBot: m.authorIsBot,
+      authorName: m.authorName,
+      isSystem: !!m.isSystem,
+      ...(m.replyTo ? { replyTo: m.replyTo } : {}),
+      content: renderMentions(m.content, { user: (id) => m.mentions?.[id] ?? null, channel: () => null, role: () => null }),
+      attachments: m.attachments ?? [],
+    }
+  }
+
+  /**
+   * The owner's yes or no to the bot's question in this chat. Returns false when the message is not
+   * such an answer (anyone else's yes or no is ordinary chat).
+   */
+  async function answer(m: ChatMessage, s: State, config: Config): Promise<boolean> {
+    if (m.authorId !== config.ownerId) return false
+    const open = s.waiting.filter((w) => w.chatId === m.chatId && w.questionId)
+    if (!open.length) return false
+    const parsed = parseAnswer(m.content)
+    if (!parsed) return false
+    const questionId = m.replyTo && open.some((w) => w.questionId === m.replyTo) ? m.replyTo : open.map((w) => w.questionId!).sort(compareIds).at(-1)!
+    const asked = open.filter((w) => w.questionId === questionId).sort((a, b) => (a.n ?? 0) - (b.n ?? 0))
+    const allowed = asked.filter((w) => !parsed.picks || parsed.picks.includes(w.n ?? 0))
+    if (!allowed.length) return false
+    s.waiting = s.waiting.filter((w) => !allowed.includes(w))
+    store.save(s)
+    for (const w of allowed) {
+      await chat.unreact(w.chatId, w.id, PAUSED_MARK).catch(fail(`removing ${PAUSED_MARK} from ${w.id}`))
+      if (parsed.yes) {
+        const note = `(sent ${formatWhen(w.timestamp)}, while the laptop was unreachable; it may be out of date) `
+        await deps.deliver({ id: w.id, chatId: w.chatId, parentId: w.parentId, guildId: config.guildId, authorId: w.authorId, authorIsBot: false, authorName: w.authorName, content: note + w.content, attachments: w.attachments })
+      } else {
+        await chat.react(w.chatId, w.id, SKIPPED_MARK).catch(fail(`${SKIPPED_MARK} on ${w.id}`))
+      }
+    }
+    log(`catch-up: the owner answered ${parsed.yes ? 'yes' : 'no'} for ${allowed.length} message(s) in ${m.chatId}`)
+    return true
+  }
+
+  /**
+   * A message from the gateway. Returns true when it is already handled (a sweep got it first) or is an
+   * answer to a catch-up question; the bridge then does nothing more with it.
+   */
+  async function onLive(m: ChatMessage): Promise<boolean> {
+    const config = registry.readConfig()
+    if (!config || m.guildId !== config.guildId) return false
+    const records = registry.list()
+    if (!chatOf(m, records)) return false
+    if (handled.has(m.id)) return true
+    handled.add(m.id)
+    const s = store.load()
+    if (swept.has(m.chatId)) {
+      advance(s, m.chatId, m.id)
+      store.save(s)
+    }
+    if (m.authorIsBot || m.isSystem) return false
+    return answer(m, s, config)
+  }
+
+  async function listAfter(chatId: string, after: string): Promise<ListedMessage[]> {
+    const out: ListedMessage[] = []
+    let cursor = after
+    for (let page = 0; page < 20; page++) {
+      const batch = await api.listMessages(chatId, { after: cursor, limit: 100 })
+      if (!batch.length) break
+      batch.sort((a, b) => compareIds(a.id, b.id))
+      out.push(...batch)
+      cursor = batch[batch.length - 1].id
+      if (batch.length < 100) break
+    }
+    return out
+  }
+
+  /** Read every linked chat from its watermark and handle what was missed. */
+  async function sweep(): Promise<void> {
+    const config = registry.readConfig()
+    if (!config) return
+    const records = registry.list()
+    const active = await api.activeThreads(config.guildId).catch((err) => (fail('listing threads')(err), [] as { id: string; parentId: string }[]))
+    const all = chats(records, active)
+    const s = store.load()
+    const present = snowflakeAt(now())
+    if (!s.initialized) {
+      // First run: everything before now was handled live already.
+      for (const c of all) {
+        s.watermarks[c.chatId] = present
+        swept.add(c.chatId)
+      }
+      s.initialized = true
+      store.save(s)
+      return
+    }
+    const askAfterMs = (config.catchUpAskAfterMinutes ?? DEFAULT_ASK_AFTER_MINUTES) * 60_000
+    const byProject = new Map<string, Chat[]>()
+    for (const c of all) byProject.set(c.project.name, [...(byProject.get(c.project.name) ?? []), c])
+
+    for (const [, group] of byProject) {
+      const project = group[0].project
+      if (isPaused(project, records)) {
+        // A cut-off project is not caught up; when it is turned back on, it starts from the present.
+        for (const c of group) {
+          s.watermarks[c.chatId] = present
+          swept.add(c.chatId)
+        }
+        continue
+      }
+      const backlog: { m: ChatMessage; ts: number }[] = []
+      for (const c of group) {
+        const start = s.watermarks[c.chatId] ?? (c.record ? snowflakeAt(Date.parse(c.record.createdAt) || now()) : present)
+        if (!s.watermarks[c.chatId]) s.watermarks[c.chatId] = start
+        let listed: ListedMessage[]
+        try {
+          listed = await listAfter(c.chatId, start)
+        } catch (err) {
+          fail(`reading ${c.chatId}`)(err)
+          continue
+        }
+        for (const m of listed) backlog.push({ m: toChat(m, c, config.guildId), ts: Date.parse(m.timestamp) || now() })
+      }
+      backlog.sort((a, b) => compareIds(a.m.id, b.m.id))
+
+      // Answers to questions asked before are answers, not new work.
+      const fresh: typeof backlog = []
+      for (const b of backlog) {
+        if (handled.has(b.m.id)) continue
+        handled.add(b.m.id)
+        advance(s, b.m.chatId, b.m.id)
+        if (!b.m.authorIsBot && !b.m.isSystem && (await answer(b.m, s, config))) continue
+        fresh.push(b)
+      }
+      const actions = classifyBacklog(
+        fresh.map((b) => ({ id: b.m.id, ts: b.ts, authorId: b.m.authorId, route: route({ channelId: b.m.chatId, parentId: b.m.parentId, authorId: b.m.authorId, authorIsBot: b.m.authorIsBot, isSystem: b.m.isSystem, content: b.m.content }, records, config) })),
+        { now: now(), askAfterMs },
+      )
+      const asked: Waiting[] = []
+      for (let k = 0; k < fresh.length; k++) {
+        const m = fresh[k].m
+        switch (actions[k]) {
+          case 'pass':
+            await deps.deliver(m).catch(fail(`delivering ${m.id}`))
+            break
+          case 'ask':
+            asked.push({ id: m.id, chatId: m.chatId, parentId: m.parentId, authorId: m.authorId, authorName: m.authorName, content: m.content, attachments: m.attachments, timestamp: new Date(fresh[k].ts).toISOString() })
+            await chat.react(m.chatId, m.id, PAUSED_MARK).catch(fail(`${PAUSED_MARK} on ${m.id}`))
+            break
+          case 'skip-mark':
+            await chat.react(m.chatId, m.id, SKIPPED_MARK).catch(fail(`${SKIPPED_MARK} on ${m.id}`))
+            break
+        }
+      }
+      // One question per chat, as a reply to its oldest waiting message.
+      for (const chatId of [...new Set(asked.map((w) => w.chatId))]) {
+        const items = asked.filter((w) => w.chatId === chatId)
+        try {
+          const sent = await api.sendMessage(chatId, questionText(items, config.ownerId), { mentionUserIds: questionMentions(items, config.ownerId), replyTo: items[0].id })
+          items.forEach((w, k) => ((w.questionId = sent.id), (w.n = k + 1)))
+          log(`catch-up: asked about ${items.length} message(s) in ${chatId}`)
+        } catch (err) {
+          fail(`asking in ${chatId}`)(err)
+        }
+        s.waiting.push(...items)
+      }
+      for (const c of group) swept.add(c.chatId)
+      store.save(s)
+    }
+    store.save(s)
+  }
+
+  /** Called often by the bridge loop; sweeps when asked to and every few minutes. */
+  async function tick(): Promise<void> {
+    if (sweeping) return
+    if (!sweepWanted && now() - lastSweep < (deps.sweepEveryMs ?? 5 * 60_000)) return
+    sweeping = true
+    sweepWanted = false
+    lastSweep = now()
+    try {
+      await sweep()
+    } catch (err) {
+      fail('sweep')(err)
+    } finally {
+      sweeping = false
+    }
+  }
+
+  return {
+    onLive,
+    tick,
+    sweep,
+    /** Read missed messages on the next tick (connected or reconnected). */
+    sweepSoon: () => {
+      sweepWanted = true
+      swept.clear()
+    },
+    waiting: () => store.load().waiting,
+  }
+}
+
+export type CatchUp = ReturnType<typeof createCatchUp>

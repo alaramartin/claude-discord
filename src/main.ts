@@ -1,4 +1,5 @@
-import { createBridge, loggedChat, type ChatPort } from './bridge'
+import { createBridge, loggedChat, type ChatMessage, type ChatPort } from './bridge'
+import { createCatchUp } from './catchup'
 import { realDeps, runCli } from './cli'
 import { createDiscordPort } from './discord-port'
 import { homeDir, openRegistry } from './registry'
@@ -48,18 +49,27 @@ async function runBridge(token: string): Promise<void> {
     bridge,
     log,
   })
+  /** #ideas, #feedback and task questions first; everything else is routed to sessions. */
+  const handle = async (m: ChatMessage) => {
+    if (await engine!.onMessage(m)) return
+    await bridge.handleMessage(m)
+  }
+  const catchUp = createCatchUp({ registry, api: createDiscordApi(token), chat: loggedChat(chat, log, () => 'catch-up'), deliver: handle, log })
   const discord = createDiscordPort(
     (m) => {
       void (async () => {
-        // #ideas, #feedback and task questions first; everything else is routed to sessions.
-        if (await engine!.onMessage(m)) return
-        await bridge.handleMessage(m)
+        // Messages a catch-up sweep already handled, and answers to its questions, stop here.
+        if (await catchUp.onLive(m)) return
+        await handle(m)
       })().catch((err) => log(`message ${m.id}: ${err}`))
     },
     log,
     {
       onReaction: (r) => void engine!.onReaction(r).catch((err) => log(`reaction on ${r.messageId}: ${err}`)),
-      onConnected: () => engine!.sweepSoon(),
+      onConnected: () => {
+        engine!.sweepSoon()
+        catchUp.sweepSoon()
+      },
     },
   )
   port = discord.port
@@ -70,6 +80,7 @@ async function runBridge(token: string): Promise<void> {
   }, 250)
   const tasksTimer = setInterval(() => {
     engine!.tick().catch((err) => log(`tasks: ${err}`))
+    catchUp.tick().catch((err) => log(`catch-up: ${err}`))
   }, 2000)
   const stop = () => {
     clearInterval(timer)
