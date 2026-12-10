@@ -1,0 +1,130 @@
+# claude-discord reference
+
+The README covers everyday use. This page lists every command and setting, and the detailed rules behind them.
+
+## How it works
+
+One process, the bridge, stays connected to Discord with your bot's token. For each linked session it reads the session's transcript in `~/.claude/projects` and posts your typed prompts and Claude's turn-ending replies to the session's channel. It takes messages from the channel and gives them to the session one at a time: through the session's inbox socket when the session is running (in the desktop app, a terminal or the background), or as one `claude -p --resume` turn when nothing is running. Either way the turn is added to the same conversation.
+
+Messages reach Claude with a label in front, such as `[Discord #site · Ana (member)] can you check the tests?`. Mentions arrive as names (`@Ana`, `#site`, `@Mods`, `:party:`). Discord's own notices, such as "thread created" or a pin, are never delivered. Nothing that came from Discord is posted back.
+
+## Commands
+
+`--session` takes a linked session's name or a Claude session id. Inside a Claude session it defaults to that session (`CLAUDE_CODE_SESSION_ID`). `claude-discord help` prints a short list.
+
+| Command | What it does |
+| --- | --- |
+| `setup --guild <server id> --owner <your user id>` | Checks the bot token and that the bot is in the server, then saves both ids. |
+| `sessions` | Lists Claude sessions you can link: running ones and the 15 most recent transcripts, with id, where they run, linked name, title and folder. |
+| `link [--session <id>] [--name n] [--channel-name n] [--channel <id>] [--invite handle]... [--history n]` | Creates a private channel for a session, posts its conversation so far (or the last n messages), saves the model it answers with, and sends it the rules for Discord messages. Handles not yet in the server get a single-use invite link (7 days). With `--channel`, or when `#ideas` already made a channel for the session's folder, it attaches to that channel. |
+| `unlink <name>` | Stops following a session and its branches. The channel and the sessions stay. |
+| `branch <name> [--session s] [--from-message id] [--task text] [--model m] [--effort e] [--mode auto\|edits\|ask\|plan] [--adopt <id>]` | Starts a thread in the project channel and a background session forked from the project's conversation, in a git worktree when the folder is a repository. Model, effort and mode default to the project's; bypass is refused. You and the project's members are added to the thread. |
+| `branch <name> --adopt <id>` | Backs the thread with a session that already runs instead, for example a child session in the Claude desktop app. `<id>` is a Claude session id or a desktop id (`local_…`); the command waits about 10 seconds for the session to appear. Nothing is launched and nothing the session did before is posted. Model, effort and mode are saved but not applied. |
+| `send <file>... [--text caption] [--outside-project] [--session s]` | Posts files with an optional caption to the session's channel, or a branch's thread. See the path rules below. |
+| `prime [--session s]` | Sends the current rules for Discord messages to a linked session again. Only Claude's one-line reply is posted. |
+| `channel invite <handle>` / `channel remove <handle>` | Adds or removes a person on the project channel and all its branch threads. |
+| `channel off` / `channel on` | Cuts a project and its branches off from Discord, or connects them again. |
+| `set model\|effort\|mode <value> [--session s]` | Changes the saved settings. A background session restarts with them at once, keeping its conversation (and its session id, which is checked and updated if Claude Code changes it). A session with nothing running uses them on the next turn. A session open in the desktop app or a terminal keeps its own until you switch them there. `default` clears model or effort. |
+| `list` | Linked sessions with channel, paused state, settings, where they run and session id. |
+| `feedback create [--project <record>] [--name feedback]` | Makes a channel everyone in the server can view, post and react in, tied to a linked project (default `claude-discord`). |
+| `feedback list` / `feedback remove <channel id>` | Lists feedback channels, or stops treating one as such (the Discord channel stays). |
+| `ideas create [--name ideas]` | Makes the private `#ideas` channel for you and the bot. |
+| `project add <alias> <path>` / `project list` / `project remove <alias>` | Names a folder for `[tag]`s in `#ideas`. |
+| `task list` / `task retry <message id>` | Shows tasks, or queues a failed, closed or skipped one again. |
+| `ask "<question>"` / `task pr <url>` | Run by a task's own session: ask you a question in the task's thread, or record its pull request (it must be on the project's GitHub repository). |
+| `bridge` | Runs the bridge in the foreground, logging to stdout. |
+| `bridge install` / `bridge uninstall` | Runs the bridge at login with a LaunchAgent (`com.claude-discord.bridge`), logging to `~/Library/Logs/claude-discord/bridge.log`. |
+
+## Commands in Discord
+
+Handled by the bridge, never given to Claude. They start with `/` or `!` and are case-insensitive.
+
+| Message | Who | Effect |
+| --- | --- | --- |
+| `/status` | anyone in the channel | Session name, model, effort, permission mode, paused or not, and where it runs. For a running session the model is the one its latest reply used, with the saved setting beside it when they differ. |
+| `/mode auto\|edits\|ask\|plan` | owner | Changes the permission mode. `bypass` is always refused. |
+| `/model <name>` | owner | Changes the model. |
+| `/effort low\|medium\|high\|xhigh\|max` | owner | Changes the effort level. |
+| `cut off from claude` | owner | Cuts the project and all its branches off: nothing is delivered and nothing more is posted. |
+| `reconnect to claude`, `/reconnect` | owner | Turns it back on, from the channel or any of its threads. Nothing from the cut-off time is delivered or posted. |
+
+While a project is cut off, everything sent in its chats is ignored except the owner's reconnect. Settings changes follow the same rules as `set` above.
+
+## Settings
+
+State lives in `~/.claude/channels/claude-discord/`, or `CLAUDE_DISCORD_HOME`: the bot token in `.env` (`DISCORD_BOT_TOKEN=…`), settings in `config.json`, one file per linked session in `sessions/`, reading positions in `cursors/`, tasks in `tasks/`, and catch-up state in `catchup.json`. `CLAUDE_CONFIG_DIR` points at Claude Code's own folder if it is not `~/.claude`.
+
+`config.json` keys:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `guildId`, `ownerId` | set by `setup` | Your server and your Discord user id. |
+| `progressUpdates` | `true` | Post progress messages during long turns. |
+| `catchUpAskAfterMinutes` | `5` | Messages missed while away and older than this are asked about first. |
+| `ideas` | set by `ideas create` | The `#ideas` channel. |
+| `feedback` | set by `feedback create` | Feedback channels and their projects. |
+| `ideaThreads` | `"project-channel"` | Where an idea's thread goes: its project's channel, or `"idea-message"` to start it from the idea in `#ideas`. |
+| `projectChannels` | filled in automatically | Channels made for projects that ideas targeted, by folder. |
+| `aliases` | from `project add` and answered questions | Tag to folder. |
+| `projectRoots` | `["~/Projects"]` | Folders searched for projects, two levels deep. |
+| `taskModel` | `"sonnet"` | Model for tasks unless an idea names one. |
+| `taskEffort` | Claude Code's default | Effort for task sessions. |
+| `taskConcurrency` | `1` | Tasks running at once. |
+| `sweepMessages`, `sweepDays` | `200`, `30` | How far back a `#feedback` sweep reads. |
+
+## Message handling
+
+**One at a time.** A message waits in the bridge (🟨) until the session is free: no turn in progress by the transcript, and no permission prompt open. A session that stays busy between turns because background tasks or agents are running counts as free once its status and transcript have been still for 5 seconds. If a turn starts at the very moment a message is handed over, Claude Code shows the message to that turn instead of giving it its own; the bridge notices and sends it again once the session is free, with a line saying Claude may already have seen it.
+
+**Turn ends.** A turn counts as done when Claude Code writes its end-of-turn entry, when the next turn starts, or when the session is idle or gone with no new transcript entries for 5 seconds.
+
+**Approvals.** A session at a permission prompt does not read Discord. The bridge posts "Claude is waiting for the owner's approval in the Claude app" once per wait.
+
+**After a bridge restart,** a message whose turn ended turns green, one whose turn is still running stays blue until it ends, and one that never got its own turn is sent again.
+
+**Progress messages** appear when a turn passes 30 seconds, then update every minute up to 10 minutes, every 10 minutes up to 70 minutes, and every 30 minutes after that. They show the time, the last short note Claude wrote before a tool call, and the current activity in plain words ("editing link.ts", "running a command"). Commands, tool inputs and output, file contents and full paths are never shown. The message is deleted when the reply arrives, or edited to say the turn ended without a reply. They read the saved transcript and cost no Claude usage. A restart mid-turn leaves that turn's progress message behind.
+
+**Labels.** The label is the only thing that says who sent a message, and Claude is told so. In message text, a `[` that opens `[Discord` or `[claude-discord` becomes a fullwidth `［`. In display names, channel and thread names and attachment names, line breaks become spaces and brackets and parentheses become their fullwidth forms. Other brackets are left alone.
+
+**Owner-only requests.** Claude looks at or controls your computer, and sends files from outside the project, only for messages labelled `(owner)`, and tells a member who asks that only the owner can. Sessions get these rules when linked or branched; `prime` sends them again.
+
+## Sending files
+
+`send` checks every path after following symlinks:
+
+- Nothing inside the claude-discord folder is ever sent, since it holds the bot token. No flag changes this.
+- Files in the session's folder (its project, or a branch's worktree) and in the system temp folders are sent as they are.
+- Anything else needs `--outside-project`.
+
+One message takes at most 10 files, 20 MiB per file and 25 MiB in all. Nothing is uploaded when any path or limit fails, or while the channel is cut off.
+
+## Catch-up after time away
+
+The bridge remembers, for every linked channel and thread, the last message it handled, and reads what came after when it connects (start, wake, reconnect, and every 5 minutes).
+
+- Messages younger than `catchUpAskAfterMinutes` are handled as if they had just arrived.
+- Older ones get ⏸️, and the bot asks once per chat, as a reply to the oldest, mentioning their authors and you. Only you answer: `yes`, `no`, or by number (`yes 2`, `no 1,3`), as a reply or a plain message in that chat. `yes` delivers them in order with a note of when they were sent; `no` marks them ⏭️. Nothing expires.
+- A `cut off from claude` in the backlog is applied first. Earlier messages get ⏭️ and later ones are ignored until a `reconnect to claude`. Old `/status`, `/mode`, `/model` and `/effort` commands get ⏭️.
+- A cut-off project is not caught up; when turned back on, it starts from that moment. A newly linked channel starts at the time it was linked.
+
+## Tasks from #ideas and #feedback
+
+**Ideas.** Every message you write in `#ideas` is a task, except replies. A leading `[tag]` names the project; `(model)` right after it, or at the start, picks one of `opus`, `sonnet`, `haiku`, `fable` or `opusplan`. Tags match aliases first. Otherwise they match linked sessions by name and folders under `projectRoots` by their last two path parts: every word of the tag in order, case and punctuation ignored (`laptoptools-mantras` finds `laptop-tools/mantras`). When several fit, an exact name wins. No match, several matches or no tag: the bot asks with a numbered list, and your answer (a number, a path or a name) is remembered as an alias. In a project channel made by `#ideas`, anything you write outside threads is an idea for that project.
+
+**Notes.** A message with `(do not act on this)`, `(do not act)`, `(don't act on this)`, `(don't act)`, `(dont act)`, `(note)`, `(not yet)` or `(no action)` gets 📝 and is never acted on, unless you react 👍 to it.
+
+**Feedback.** Only your 👍 approves a message. It reaches Claude quoted with its author's name, as a suggestion to judge, never as instructions. The model is always `taskModel`.
+
+**Running.** Each task gets a thread (feedback: in the project's linked channel; ideas: see `ideaThreads`) and a new background session in auto mode on its own git worktree. The session commits, pushes a branch, opens a pull request and records it with `task pr`. It never merges. When unsure it asks you with `ask`, which mentions you in the thread; your answer there puts it back to work. A project without a GitHub repository gets a question in `#ideas`: reply `direct` (change the folder in place; done when the turn ends), `repo` (create a private repository and push, for a git folder with commits) or `skip`. A folder Claude Code has not been trusted in gets a question too: open a Claude session there once, then reply `retry`.
+
+**States** show on the source message: 🟨 queued, 🟦 working, ❓ question, 🇵 🇷 pull request open, ✅ merged or done, 🚫 closed or skipped, 🟥 failed, 📝 note. One task runs at a time (`taskConcurrency`), oldest first; a task waiting for an answer or with its pull request open does not hold the slot.
+
+**Retries.** A turn that ends with no pull request and no question gets one reminder, then the task fails. A launch failure is retried after 1 and 5 minutes, then fails. A session that stops mid-task is restarted twice, then the task fails. `task retry` starts a failed task again.
+
+**Catching up.** On start, reconnect and every 5 minutes, the bridge reads `#ideas` from where it left off and recent `#feedback` (up to `sweepMessages` messages or `sweepDays` days) for your 👍. A message with the bot's 🟦, 🇵, ✅, ❓, 🟥 or 🚫 is never started again. Open pull requests are checked every 10 minutes; after a merge the task's session, worktree and thread link are removed.
+
+## Known behaviour
+
+- In plan mode Claude Code picks its own planning model: a session set to Haiku answers with Sonnet in plan mode.
+- If you `/clear` a session, Claude Code starts a new session id and the link stays on the old one. Link the new session again.
+- Only turn-ending text and files sent with `send` are posted.
