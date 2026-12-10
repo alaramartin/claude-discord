@@ -1,3 +1,5 @@
+import { existsSync } from 'fs'
+import { dirname, resolve } from 'path'
 import type { Effort, PermissionMode } from './registry'
 
 /** Stored permission mode to the value of `claude --permission-mode`. */
@@ -84,6 +86,33 @@ async function run(cmd: string[], cwd: string, timeoutMs = 120_000): Promise<{ c
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
+export type Worktree = { root: string; branch: string }
+
+/** Rebuild a removed worktree at `path` on its branch, starting from the repository's current HEAD. */
+export async function restoreWorktree(tree: Worktree, path: string): Promise<void> {
+  const add = await run(['git', '-C', tree.root, 'worktree', 'add', '-b', tree.branch, path], tree.root, 30_000)
+  if (add.code === 0) return
+  const again = await run(['git', '-C', tree.root, 'worktree', 'add', path, tree.branch], tree.root, 30_000)
+  if (again.code !== 0) throw new Error(`could not restore the worktree ${path}: ${(again.stderr || add.stderr).trim().split('\n').at(-1) ?? ''}`)
+}
+
+/** The repository and branch behind a linked worktree folder, or null when cwd is not one. */
+async function worktreeOf(cwd: string): Promise<Worktree | null> {
+  try {
+    const [common, top, branch] = await Promise.all([
+      run(['git', '-C', cwd, 'rev-parse', '--git-common-dir'], cwd, 10_000),
+      run(['git', '-C', cwd, 'rev-parse', '--show-toplevel'], cwd, 10_000),
+      run(['git', '-C', cwd, 'branch', '--show-current'], cwd, 10_000),
+    ])
+    if (common.code !== 0 || top.code !== 0 || !branch.stdout.trim()) return null
+    const commonDir = resolve(cwd, common.stdout.trim())
+    if (commonDir === resolve(top.stdout.trim(), '.git')) return null
+    return { root: dirname(commonDir), branch: branch.stdout.trim() }
+  } catch {
+    return null
+  }
+}
+
 export function createRunner(claude = 'claude', opts: { headlessTimeoutMs?: number } = {}): Runner {
   async function agents(): Promise<Agent[]> {
     const r = await run([claude, 'agents', '--json'], process.cwd(), 30_000)
@@ -117,9 +146,12 @@ export function createRunner(claude = 'claude', opts: { headlessTimeoutMs?: numb
       return launchBg(forkArgs(o), o.cwd, o.name, Date.now())
     },
     async restart(o) {
+      const tree = await worktreeOf(o.cwd)
       await run([claude, 'stop', o.jobId], o.cwd, 30_000)
       await sleep(2000)
       await run([claude, 'rm', o.jobId], o.cwd, 30_000)
+      // `claude rm` deletes a clean worktree and its branch; put it back so the session resumes in the same folder.
+      if (tree && !existsSync(o.cwd)) await restoreWorktree(tree, o.cwd)
       await launchBg(restartArgs(o), o.cwd, o.name, Date.now())
     },
     async remove(jobId) {
