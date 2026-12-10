@@ -1,4 +1,4 @@
-import { statSync } from 'fs'
+import { existsSync, statSync } from 'fs'
 import { randomUUID } from 'crypto'
 import { createActivity, SQUARE, type MessageRef } from './activity'
 import { turnSignal } from './turns'
@@ -113,12 +113,40 @@ export function formatOutbound(kind: 'prompt' | 'reply', text: string, ownerName
   return kind === 'prompt' ? `**${ownerName} (on their computer):** ${text}` : text
 }
 
+/**
+ * The ChatPort with one log line for every post, edit and delete, and every failure: chat id, record,
+ * what was done, the error. Never the text.
+ */
+export function loggedChat(chat: ChatPort, log: (line: string) => void, recordOf: (chatId: string) => string): ChatPort {
+  const wrap = async <T>(kind: string, chatId: string, f: () => Promise<T>, id?: (r: T) => string | undefined): Promise<T> => {
+    try {
+      const r = await f()
+      const shown = id?.(r)
+      log(`discord ${kind} in ${chatId} (${recordOf(chatId)})${shown ? `: ${shown}` : ''}`)
+      return r
+    } catch (err) {
+      log(`discord ${kind} in ${chatId} (${recordOf(chatId)}) failed: ${err instanceof Error ? err.message : err}`)
+      throw err
+    }
+  }
+  return {
+    ...chat,
+    send: (chatId, text) => wrap('post', chatId, () => chat.send(chatId, text), (id) => `message ${id}`),
+    edit: (chatId, messageId, text) => wrap('edit', chatId, () => chat.edit(chatId, messageId, text), () => `message ${messageId}`),
+    delete: (chatId, messageId) => wrap('delete', chatId, () => chat.delete(chatId, messageId), () => `message ${messageId}`),
+  }
+}
+
 export async function postChunked(chat: ChatPort, chatId: string, text: string): Promise<void> {
   for (const part of chunk(text, MAX_CHUNK_LIMIT, 'newline')) await chat.send(chatId, part)
 }
 
 export function createBridge(deps: BridgeDeps) {
-  const { registry, claudeHome, runner, chat } = deps
+  const { registry, claudeHome, runner } = deps
+  const chat = loggedChat(deps.chat, deps.log ?? (() => {}), (chatId) => {
+    const records = registry.list()
+    return (records.find((r) => r.threadId === chatId) ?? records.find((r) => r.kind === 'project' && r.channelId === chatId))?.name ?? '-'
+  })
   const log = deps.log ?? (() => {})
   const inject = deps.inject ?? injectSocket
   const pollMs = deps.pollMs ?? 200
@@ -134,7 +162,10 @@ export function createBridge(deps: BridgeDeps) {
 
   const queues = new Map<string, Promise<void>>()
   /** One tailer per record, with the session id whose transcript it reads. */
-  const tailers = new Map<string, { tailer: Tailer; sessionId: string }>()
+  const tailers = new Map<string, { tailer: Tailer; sessionId: string; /** Poll count when the path was last looked up. */ checked: number }>()
+  let pollCount = 0
+  /** Polls between lookups of a transcript's path while the file still exists. */
+  const RESOLVE_EVERY = 40
   /** Where a session's next reply goes: the chat of the last Discord message it was given. */
   const replyChat = new Map<string, string>()
   let ownerName: string | null = null
@@ -162,10 +193,15 @@ export function createBridge(deps: BridgeDeps) {
    */
   async function watchDelivery(rec: SessionRecord, path: string | null, from: number, msgId: string, text: string): Promise<'started' | 'folded' | 'lost'> {
     if (!path) return 'lost'
-    const t = new Tailer(path, { startOffset: from })
+    let t = new Tailer(path, { startOffset: from })
     const seen: Entry[] = []
     const giveUp = Date.now() + deliveryTimeoutMs
     for (;;) {
+      if (!existsSync(t.path)) {
+        // The transcript moved (the session changed folder): read the new file from its start.
+        const moved = findTranscript(claudeHome, rec.claudeSessionId)
+        if (moved) t = new Tailer(moved, { startOffset: 0 })
+      }
       seen.push(...t.poll())
       const start = seen.find((e) => {
         const sig = turnSignal(e)
@@ -345,6 +381,10 @@ export function createBridge(deps: BridgeDeps) {
     const chatFor = (origin: 'local' | 'discord') => (origin === 'local' ? mainChat(rec) : (replyChat.get(rec.name) ?? mainChat(rec)))
     let last: string | null = null
     for (const e of entries) {
+      if (e.type === 'relocated' && typeof e.relocatedCwd === 'string' && e.relocatedCwd !== rec.cwd) {
+        registry.update(rec.name, { cwd: e.relocatedCwd })
+        log(`${rec.name}: session moved to ${e.relocatedCwd}`)
+      }
       if (!paused) activity.onEntry(rec.name, e, chatFor)
       const item = paused ? null : classify(e)
       if (item) {
@@ -401,6 +441,7 @@ export function createBridge(deps: BridgeDeps) {
   async function poll(): Promise<void> {
     if (polling) return
     polling = true
+    pollCount++
     try {
       const config = registry.readConfig()
       if (!config) return
@@ -419,15 +460,26 @@ export function createBridge(deps: BridgeDeps) {
             const ignore = new Set<string>()
             for (const e of readEntries(cur.tailer.path)) if (typeof e.uuid === 'string') ignore.add(e.uuid)
             log(`${rec.name}: following session ${rec.claudeSessionId} (was ${cur.sessionId})`)
-            cur = { tailer: new Tailer(path, { ignore }), sessionId: rec.claudeSessionId }
+            cur = { tailer: new Tailer(path, { ignore }), sessionId: rec.claudeSessionId, checked: pollCount }
             tailers.set(rec.name, cur)
           }
         }
         if (!cur) {
           const path = findTranscript(claudeHome, rec.claudeSessionId)
           if (!path) continue
-          cur = { tailer: new Tailer(path, tailerStart(rec)), sessionId: rec.claudeSessionId }
+          cur = { tailer: new Tailer(path, tailerStart(rec)), sessionId: rec.claudeSessionId, checked: pollCount }
           tailers.set(rec.name, cur)
+        } else if (!existsSync(cur.tailer.path) || pollCount - cur.checked >= RESOLVE_EVERY) {
+          // A session that changes folder gets its transcript moved to another project folder. Look it up
+          // again when the file is gone (and now and then), and carry on after what was already read.
+          cur.checked = pollCount
+          const path = findTranscript(claudeHome, rec.claudeSessionId)
+          if (path && path !== cur.tailer.path) {
+            if (existsSync(cur.tailer.path)) await drain(rec, cur.tailer, records)
+            log(`${rec.name}: transcript moved to ${path}`)
+            cur = { tailer: new Tailer(path, { ignore: cur.tailer.seenUuids }), sessionId: rec.claudeSessionId, checked: pollCount }
+            tailers.set(rec.name, cur)
+          }
         }
         if (!settled.has(rec.name)) {
           settled.add(rec.name)

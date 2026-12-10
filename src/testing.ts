@@ -3,6 +3,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from 
 import { tmpdir } from 'os'
 import { join } from 'path'
 import type { ChatPort } from './bridge'
+import { findTranscript } from './transcript'
 import type { DiscordApi, ListedMessage, Member } from './discord-api'
 import { compareIds } from './tasks'
 import type { ForkOpts, HeadlessOpts, RestartOpts, Runner, StartOpts } from './runner'
@@ -24,8 +25,9 @@ export function fakeClaudeHome(root: string = tempDir('cd-claude-')) {
     write(sid: string, entries: object[]) {
       writeFileSync(transcript(sid), entries.map((e) => JSON.stringify(e) + '\n').join(''))
     },
+    /** Append to the session's transcript wherever it is now (it may have been moved). */
     append(sid: string, entries: object[]) {
-      appendFileSync(transcript(sid), entries.map((e) => JSON.stringify(e) + '\n').join(''))
+      appendFileSync(findTranscript(root, sid) ?? transcript(sid), entries.map((e) => JSON.stringify(e) + '\n').join(''))
     },
     live(s: LiveSession) {
       writeFileSync(join(root, 'sessions', `${s.pid}.json`), JSON.stringify(s))

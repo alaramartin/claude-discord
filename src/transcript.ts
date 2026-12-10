@@ -244,6 +244,11 @@ export class Tailer {
     }
   }
 
+  /** Uuids of every entry read so far, so a tailer on a moved copy of the file can skip them. */
+  get seenUuids(): Set<string> {
+    return new Set(this.seen)
+  }
+
   /** Byte offset reached so far. */
   get position(): number {
     return this.offset

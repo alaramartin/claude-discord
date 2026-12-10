@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { join } from 'path'
-import { cleanName, createBridge, formatInbound, neutralise, WAITING_NOTICE, type ChatMessage } from './bridge'
+import { appendFileSync, mkdirSync, renameSync } from 'fs'
+import { cleanName, createBridge, formatInbound, loggedChat, neutralise, WAITING_NOTICE, type ChatMessage } from './bridge'
 import { openRegistry, type Registry } from './registry'
 import { entry, fakeChat, fakeClaudeHome, fakeRunner, record, tempDir } from './testing'
 import { ALREADY_CONNECTED, CUT_OFF_CONFIRMATION, NOT_OWNER, RECONNECTED } from './control'
@@ -413,6 +414,61 @@ describe('outbound mirroring', () => {
     home.append(NEW, [entry.reply('after the restart')])
     await t.bridge.poll()
     expect(t.posted.map((p) => p.text)).toEqual(['before the restart', 'written just before the switch', 'after the restart'])
+  })
+
+  test('a transcript that moves to another project folder mid-stream: every reply posted exactly once', async () => {
+    const t = setup()
+    await t.bridge.poll()
+    home.append(SID, [entry.reply('before the move')])
+    await t.bridge.poll()
+    // Written to the old file, then the session changes folder and Claude Code moves the file.
+    home.append(SID, [entry.reply('written just before the move'), { type: 'relocated', relocatedCwd: '/work/elsewhere', uuid: 'reloc-1' }])
+    const moved = join(home.root, 'projects', '-work-elsewhere', `${SID}.jsonl`)
+    mkdirSync(join(home.root, 'projects', '-work-elsewhere'), { recursive: true })
+    renameSync(home.transcript(SID), moved)
+    appendFileSync(moved, JSON.stringify(entry.reply('after the move')) + '\n')
+    await t.bridge.poll()
+    appendFileSync(moved, JSON.stringify(entry.reply('later still')) + '\n')
+    await t.bridge.poll()
+    await t.bridge.poll()
+    expect(t.posted.map((p) => p.text)).toEqual(['before the move', 'written just before the move', 'after the move', 'later still'])
+    expect(reg.get('proj')!.cwd).toBe('/work/elsewhere')
+    // A restarted bridge resumes from the saved cursor in the new place without posting again.
+    const again = setup()
+    appendFileSync(moved, JSON.stringify(entry.reply('after a restart')) + '\n')
+    await again.bridge.poll()
+    expect(again.posted.map((p) => p.text)).toEqual(['after a restart'])
+  })
+
+  test('a reply in a moved transcript is delivered and posted after a Discord message', async () => {
+    const t = setup({ live: true })
+    await t.bridge.poll()
+    const moved = join(home.root, 'projects', '-work-elsewhere', `${SID}.jsonl`)
+    mkdirSync(join(home.root, 'projects', '-work-elsewhere'), { recursive: true })
+    renameSync(home.transcript(SID), moved)
+    await t.bridge.handleMessage(msg({}))
+    await t.bridge.idle()
+    expect(t.injected.length).toBe(1)
+    appendFileSync(moved, JSON.stringify(entry.reply('answer from the new folder')) + '\n')
+    await t.bridge.poll()
+    expect(t.posted.map((p) => p.text)).toEqual(['answer from the new folder'])
+  })
+
+  test('posts, edits, deletes and failures are logged without their text', async () => {
+    const lines: string[] = []
+    const { chat } = fakeChat()
+    const logged = loggedChat(chat, (l) => lines.push(l), (id) => (id === 'C1' ? 'proj' : '-'))
+    const id = await logged.send('C1', 'secret words')
+    await logged.edit('C1', id, 'more secret words')
+    await logged.delete('C1', id)
+    await logged.delete('C1', id).catch(() => {})
+    expect(lines).toEqual([
+      `discord post in C1 (proj): message ${id}`,
+      `discord edit in C1 (proj): message ${id}`,
+      `discord delete in C1 (proj): message ${id}`,
+      `discord delete in C1 (proj) failed: unknown message ${id}`,
+    ])
+    expect(lines.join('\n')).not.toContain('secret')
   })
 
   test('unlinked records stop being tailed', async () => {

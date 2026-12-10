@@ -1,4 +1,4 @@
-import { createBridge, type ChatPort } from './bridge'
+import { createBridge, loggedChat, type ChatPort } from './bridge'
 import { realDeps, runCli } from './cli'
 import { createDiscordPort } from './discord-port'
 import { homeDir, openRegistry } from './registry'
@@ -42,7 +42,7 @@ async function runBridge(token: string): Promise<void> {
     registry,
     tasks: openTasks(homeDir()),
     api: createDiscordApi(token),
-    chat,
+    chat: loggedChat(chat, log, () => 'task'),
     runner,
     github: createGitHub(run),
     bridge,
