@@ -1,0 +1,209 @@
+const BASE = 'https://discord.com/api/v10'
+
+export type Member = { id: string; username: string; displayName: string }
+
+export type DiscordApi = {
+  getBotUser(): Promise<{ id: string; username: string }>
+  listGuilds(): Promise<{ id: string; name: string }[]>
+  /** Private text channel: @everyone cannot view it; the bot and each memberId can view, read history, send, send in threads, create public threads, attach files, add reactions. */
+  createPrivateChannel(opts: {
+    guildId: string
+    name: string
+    botId: string
+    memberIds: string[]
+    topic?: string
+    categoryId?: string
+  }): Promise<{ id: string; name: string }>
+  /** Give one user access to an existing private channel (member permission overwrite). */
+  addMember(channelId: string, userId: string): Promise<void>
+  removeMember(channelId: string, userId: string): Promise<void>
+  /** Resolve a handle to a server member. Strips a leading "@", matches username exactly (case-insensitive); returns null when there is no exact match. */
+  findMember(guildId: string, handle: string): Promise<Member | null>
+  /** Invite link to the server for someone who is not a member yet. Defaults: single use, expires in 7 days, unique. */
+  createInvite(
+    channelId: string,
+    opts?: { maxUses?: number; maxAgeSeconds?: number },
+  ): Promise<{ code: string; url: string }>
+  deleteChannel(channelId: string): Promise<void>
+}
+
+export class DiscordApiError extends Error {
+  status: number
+  code?: number
+  hint?: string
+  constructor(message: string, status: number, code?: number, hint?: string) {
+    super(message)
+    this.name = 'DiscordApiError'
+    this.status = status
+    this.code = code
+    this.hint = hint
+  }
+}
+
+// Permission bits, sent to Discord as decimal strings.
+const VIEW_CHANNEL = 1n << 10n
+const SEND_MESSAGES = 1n << 11n
+const READ_MESSAGE_HISTORY = 1n << 16n
+const ATTACH_FILES = 1n << 15n
+const ADD_REACTIONS = 1n << 6n
+const CREATE_PUBLIC_THREADS = 1n << 35n
+const SEND_MESSAGES_IN_THREADS = 1n << 38n
+
+export const MEMBER_PERMISSIONS =
+  VIEW_CHANNEL |
+  SEND_MESSAGES |
+  READ_MESSAGE_HISTORY |
+  ATTACH_FILES |
+  ADD_REACTIONS |
+  CREATE_PUBLIC_THREADS |
+  SEND_MESSAGES_IN_THREADS
+
+const MAX_RETRIES = 3
+const MAX_INVITE_AGE_SECONDS = 604800
+
+/** Discord channel names: lowercase, spaces to hyphens, strip characters Discord rejects, max 100 chars, never empty. */
+export function toChannelName(raw: string): string {
+  const name = raw
+    .toLowerCase()
+    .replace(/\s+/g, '-')
+    .replace(/[^\p{L}\p{N}_-]/gu, '')
+    .replace(/-{2,}/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 100)
+    .replace(/-+$/g, '')
+  return name || 'channel'
+}
+
+function hintFor(status: number, code: number | undefined, needs: string): string | undefined {
+  if (status === 401) return 'Discord rejected the bot token. Check that the token is correct and has not been reset.'
+  switch (code) {
+    case 50001:
+      return 'Missing Access: the bot cannot see that guild or channel. Make sure the bot is in the server and can view the channel.'
+    case 50013:
+      return `Missing Permissions: the bot most likely lacks the "${needs}" permission in this server. Grant it to the bot's role, and make sure the bot's role is not blocked by a channel overwrite.`
+    case 10003:
+      return 'Unknown Channel: that channel does not exist or was deleted.'
+    case 10004:
+      return 'Unknown Guild: that server does not exist or the bot is not in it.'
+    default:
+      return undefined
+  }
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch): DiscordApi {
+  async function request<T>(
+    method: string,
+    path: string,
+    opts: { body?: unknown; needs: string },
+  ): Promise<T> {
+    const headers: Record<string, string> = { Authorization: `Bot ${token}` }
+    let body: string | undefined
+    if (opts.body !== undefined) {
+      headers['Content-Type'] = 'application/json'
+      body = JSON.stringify(opts.body)
+    }
+    for (let attempt = 0; ; attempt++) {
+      const res = await fetchImpl(`${BASE}${path}`, { method, headers, body })
+      if (res.status === 429 && attempt < MAX_RETRIES) {
+        const data = (await res.json().catch(() => ({}))) as { retry_after?: number }
+        const seconds = typeof data.retry_after === 'number' ? data.retry_after : 1
+        await sleep(Math.max(0, seconds) * 1000)
+        continue
+      }
+      if (res.ok) {
+        if (res.status === 204) return undefined as T
+        const text = await res.text()
+        return (text ? JSON.parse(text) : undefined) as T
+      }
+      const data = (await res.json().catch(() => ({}))) as { code?: number; message?: string }
+      const message = data.message ?? res.statusText ?? 'request failed'
+      throw new DiscordApiError(
+        `Discord API ${res.status}${data.code ? ` (code ${data.code})` : ''}: ${message}`,
+        res.status,
+        data.code,
+        hintFor(res.status, data.code, opts.needs),
+      )
+    }
+  }
+
+  const memberOverwrite = (id: string) => ({
+    id,
+    type: 1,
+    allow: MEMBER_PERMISSIONS.toString(),
+    deny: '0',
+  })
+
+  return {
+    async getBotUser() {
+      const u = await request<{ id: string; username: string }>('GET', '/users/@me', { needs: 'none' })
+      return { id: u.id, username: u.username }
+    },
+
+    async listGuilds() {
+      const guilds = await request<{ id: string; name: string }[]>('GET', '/users/@me/guilds', { needs: 'none' })
+      return guilds.map((g) => ({ id: g.id, name: g.name }))
+    },
+
+    async createPrivateChannel({ guildId, name, botId, memberIds, topic, categoryId }) {
+      const people = [...new Set([botId, ...memberIds])]
+      const body: Record<string, unknown> = {
+        name: toChannelName(name),
+        type: 0,
+        permission_overwrites: [
+          { id: guildId, type: 0, allow: '0', deny: VIEW_CHANNEL.toString() },
+          ...people.map(memberOverwrite),
+        ],
+      }
+      if (topic) body.topic = topic.slice(0, 1024)
+      if (categoryId) body.parent_id = categoryId
+      const ch = await request<{ id: string; name: string }>('POST', `/guilds/${guildId}/channels`, {
+        body,
+        needs: 'Manage Channels (and Manage Roles, or every permission being granted, to set overwrites)',
+      })
+      return { id: ch.id, name: ch.name }
+    },
+
+    async addMember(channelId, userId) {
+      await request('PUT', `/channels/${channelId}/permissions/${userId}`, {
+        body: { type: 1, allow: MEMBER_PERMISSIONS.toString(), deny: '0' },
+        needs: 'Manage Roles',
+      })
+    },
+
+    async removeMember(channelId, userId) {
+      await request('DELETE', `/channels/${channelId}/permissions/${userId}`, { needs: 'Manage Roles' })
+    },
+
+    async findMember(guildId, handle) {
+      const wanted = handle.trim().replace(/^@/, '').toLowerCase()
+      if (!wanted) return null
+      const results = await request<
+        { user: { id: string; username: string; global_name?: string | null }; nick?: string | null }[]
+      >('GET', `/guilds/${guildId}/members/search?query=${encodeURIComponent(wanted)}&limit=100`, {
+        needs: 'none',
+      })
+      const hit = results.find((m) => m.user.username.toLowerCase() === wanted)
+      if (!hit) return null
+      return {
+        id: hit.user.id,
+        username: hit.user.username,
+        displayName: hit.nick || hit.user.global_name || hit.user.username,
+      }
+    },
+
+    async createInvite(channelId, opts = {}) {
+      const maxAge = Math.min(opts.maxAgeSeconds ?? MAX_INVITE_AGE_SECONDS, MAX_INVITE_AGE_SECONDS)
+      const inv = await request<{ code: string }>('POST', `/channels/${channelId}/invites`, {
+        body: { max_age: maxAge, max_uses: opts.maxUses ?? 1, unique: true, temporary: false },
+        needs: 'Create Invite',
+      })
+      return { code: inv.code, url: `https://discord.gg/${inv.code}` }
+    },
+
+    async deleteChannel(channelId) {
+      await request('DELETE', `/channels/${channelId}`, { needs: 'Manage Channels' })
+    },
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "claude-discord",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "bun test" },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "discord.js": "^14.14.0"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  }
+}

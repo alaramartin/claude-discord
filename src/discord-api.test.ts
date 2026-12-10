@@ -1,0 +1,232 @@
+import { describe, expect, test } from 'bun:test'
+import { createDiscordApi, DiscordApiError, toChannelName } from './discord-api'
+
+type Call = { url: string; method: string; headers: Record<string, string>; body: any }
+
+function fake(responses: (Response | (() => Response))[]) {
+  const calls: Call[] = []
+  const impl = (async (url: string, init: RequestInit) => {
+    calls.push({
+      url,
+      method: init.method ?? 'GET',
+      headers: init.headers as Record<string, string>,
+      body: init.body ? JSON.parse(init.body as string) : undefined,
+    })
+    const next = responses.shift()!
+    return typeof next === 'function' ? next() : next
+  }) as unknown as typeof fetch
+  return { calls, impl }
+}
+
+const json = (data: unknown, status = 200) =>
+  new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } })
+const empty = () => new Response(null, { status: 204 })
+
+const BASE = 'https://discord.com/api/v10'
+const MEMBER_BITS = String((1 << 10) | (1 << 11) | (1 << 16) | (1 << 15) | (1 << 6)) // before thread bits
+const FULL = (BigInt(MEMBER_BITS) | (1n << 35n) | (1n << 38n)).toString()
+
+describe('requests', () => {
+  test('getBotUser and auth header', async () => {
+    const f = fake([json({ id: '1', username: 'bot', extra: 1 })])
+    const api = createDiscordApi('tok', f.impl)
+    expect(await api.getBotUser()).toEqual({ id: '1', username: 'bot' })
+    expect(f.calls[0].url).toBe(`${BASE}/users/@me`)
+    expect(f.calls[0].method).toBe('GET')
+    expect(f.calls[0].headers.Authorization).toBe('Bot tok')
+  })
+
+  test('listGuilds', async () => {
+    const f = fake([json([{ id: '9', name: 'S', owner: true }])])
+    expect(await createDiscordApi('t', f.impl).listGuilds()).toEqual([{ id: '9', name: 'S' }])
+    expect(f.calls[0].url).toBe(`${BASE}/users/@me/guilds`)
+  })
+
+  test('createPrivateChannel overwrites and bits', async () => {
+    const f = fake([json({ id: 'c1', name: 'my-room' })])
+    const api = createDiscordApi('t', f.impl)
+    const out = await api.createPrivateChannel({
+      guildId: 'G',
+      name: 'My Room!',
+      botId: 'B',
+      memberIds: ['U1', 'B', 'U1', 'U2'],
+      topic: 'hi',
+      categoryId: 'CAT',
+    })
+    expect(out).toEqual({ id: 'c1', name: 'my-room' })
+    const c = f.calls[0]
+    expect(c.url).toBe(`${BASE}/guilds/G/channels`)
+    expect(c.method).toBe('POST')
+    expect(c.body.name).toBe('my-room')
+    expect(c.body.type).toBe(0)
+    expect(c.body.topic).toBe('hi')
+    expect(c.body.parent_id).toBe('CAT')
+    expect(FULL).toBe('309237746752')
+    expect(c.body.permission_overwrites).toEqual([
+      { id: 'G', type: 0, allow: '0', deny: '1024' },
+      { id: 'B', type: 1, allow: FULL, deny: '0' },
+      { id: 'U1', type: 1, allow: FULL, deny: '0' },
+      { id: 'U2', type: 1, allow: FULL, deny: '0' },
+    ])
+  })
+
+  test('createPrivateChannel omits optional fields', async () => {
+    const f = fake([json({ id: 'c', name: 'x' })])
+    await createDiscordApi('t', f.impl).createPrivateChannel({ guildId: 'G', name: 'x', botId: 'B', memberIds: [] })
+    expect('topic' in f.calls[0].body).toBe(false)
+    expect('parent_id' in f.calls[0].body).toBe(false)
+  })
+
+  test('addMember', async () => {
+    const f = fake([empty()])
+    await createDiscordApi('t', f.impl).addMember('C', 'U')
+    expect(f.calls[0].url).toBe(`${BASE}/channels/C/permissions/U`)
+    expect(f.calls[0].method).toBe('PUT')
+    expect(f.calls[0].body).toEqual({ type: 1, allow: FULL, deny: '0' })
+  })
+
+  test('removeMember', async () => {
+    const f = fake([empty()])
+    await createDiscordApi('t', f.impl).removeMember('C', 'U')
+    expect(f.calls[0].url).toBe(`${BASE}/channels/C/permissions/U`)
+    expect(f.calls[0].method).toBe('DELETE')
+    expect(f.calls[0].body).toBeUndefined()
+  })
+
+  test('deleteChannel', async () => {
+    const f = fake([json({ id: 'C' })])
+    await createDiscordApi('t', f.impl).deleteChannel('C')
+    expect(f.calls[0].url).toBe(`${BASE}/channels/C`)
+    expect(f.calls[0].method).toBe('DELETE')
+  })
+
+  test('createInvite defaults and overrides', async () => {
+    const f = fake([json({ code: 'abc' }), json({ code: 'def' })])
+    const api = createDiscordApi('t', f.impl)
+    expect(await api.createInvite('C')).toEqual({ code: 'abc', url: 'https://discord.gg/abc' })
+    expect(f.calls[0].url).toBe(`${BASE}/channels/C/invites`)
+    expect(f.calls[0].method).toBe('POST')
+    expect(f.calls[0].body).toEqual({ max_age: 604800, max_uses: 1, unique: true, temporary: false })
+    await api.createInvite('C', { maxUses: 5, maxAgeSeconds: 3600 })
+    expect(f.calls[1].body.max_uses).toBe(5)
+    expect(f.calls[1].body.max_age).toBe(3600)
+  })
+})
+
+describe('findMember', () => {
+  const m = (username: string, id: string, extra: object = {}) => ({ user: { id, username, global_name: null }, ...extra })
+
+  test('exact match, strips @, case-insensitive, prefers nick for displayName', async () => {
+    const f = fake([json([m('alarabot', '1'), m('alara', '2', { nick: 'Al' })])])
+    const r = await createDiscordApi('t', f.impl).findMember('G', '@Alara')
+    expect(r).toEqual({ id: '2', username: 'alara', displayName: 'Al' })
+    expect(f.calls[0].url).toBe(`${BASE}/guilds/G/members/search?query=alara&limit=100`)
+  })
+
+  test('displayName falls back to global_name then username', async () => {
+    const f = fake([
+      json([{ user: { id: '1', username: 'a', global_name: 'Aaa' } }]),
+      json([m('b', '2')]),
+    ])
+    const api = createDiscordApi('t', f.impl)
+    expect((await api.findMember('G', 'a'))!.displayName).toBe('Aaa')
+    expect((await api.findMember('G', 'b'))!.displayName).toBe('b')
+  })
+
+  test('no exact match returns null', async () => {
+    const f = fake([json([m('alarabot', '1')])])
+    expect(await createDiscordApi('t', f.impl).findMember('G', 'alara')).toBeNull()
+  })
+
+  test('empty handle returns null without a request', async () => {
+    const f = fake([])
+    expect(await createDiscordApi('t', f.impl).findMember('G', ' @ ')).toBeNull()
+    expect(f.calls.length).toBe(0)
+  })
+})
+
+describe('toChannelName', () => {
+  test('basics', () => {
+    expect(toChannelName('Hello World')).toBe('hello-world')
+    expect(toChannelName('  a   b  ')).toBe('a-b')
+    expect(toChannelName('fix: bug #12 (urgent)!')).toBe('fix-bug-12-urgent')
+    expect(toChannelName('snake_case-ok')).toBe('snake_case-ok')
+    expect(toChannelName('--x--')).toBe('x')
+  })
+  test('never empty', () => {
+    expect(toChannelName('')).toBe('channel')
+    expect(toChannelName('!!!')).toBe('channel')
+  })
+  test('max 100 chars', () => {
+    const n = toChannelName('a'.repeat(150))
+    expect(n.length).toBe(100)
+    expect(toChannelName('a'.repeat(99) + ' b').endsWith('-')).toBe(false)
+  })
+  test('keeps unicode letters', () => {
+    expect(toChannelName('Çalışma Odası')).toBe('çalışma-odası')
+  })
+})
+
+describe('retry and errors', () => {
+  test('retries on 429 then succeeds', async () => {
+    const f = fake([json({ retry_after: 0 }, 429), json({ retry_after: 0 }, 429), json({ id: '1', username: 'b' })])
+    const r = await createDiscordApi('t', f.impl).getBotUser()
+    expect(r.id).toBe('1')
+    expect(f.calls.length).toBe(3)
+  })
+
+  test('waits retry_after seconds', async () => {
+    const f = fake([json({ retry_after: 0.05 }, 429), json({ id: '1', username: 'b' })])
+    const t = Date.now()
+    await createDiscordApi('t', f.impl).getBotUser()
+    expect(Date.now() - t).toBeGreaterThanOrEqual(45)
+  })
+
+  test('gives up after 3 retries', async () => {
+    const f = fake([1, 2, 3, 4].map(() => () => json({ retry_after: 0, message: 'slow down' }, 429)))
+    const err = await createDiscordApi('t', f.impl).getBotUser().catch((e) => e)
+    expect(err).toBeInstanceOf(DiscordApiError)
+    expect(err.status).toBe(429)
+    expect(f.calls.length).toBe(4)
+  })
+
+  async function fail(status: number, code: number | undefined, run: (api: ReturnType<typeof createDiscordApi>) => Promise<unknown>) {
+    const f = fake([json({ code, message: 'boom' }, status)])
+    return (await run(createDiscordApi('SECRET', f.impl)).catch((e) => e)) as DiscordApiError
+  }
+
+  test('50013 names the permission per call', async () => {
+    const a = await fail(403, 50013, (api) => api.createPrivateChannel({ guildId: 'G', name: 'x', botId: 'B', memberIds: [] }))
+    expect(a.status).toBe(403)
+    expect(a.code).toBe(50013)
+    expect(a.message).toContain('boom')
+    expect(a.hint).toContain('Manage Channels')
+    const b = await fail(403, 50013, (api) => api.addMember('C', 'U'))
+    expect(b.hint).toContain('Manage Roles')
+    const c = await fail(403, 50013, (api) => api.createInvite('C'))
+    expect(c.hint).toContain('Create Invite')
+    const d = await fail(403, 50013, (api) => api.deleteChannel('C'))
+    expect(d.hint).toContain('Manage Channels')
+  })
+
+  test('other hints', async () => {
+    expect((await fail(403, 50001, (api) => api.deleteChannel('C'))).hint).toContain('Missing Access')
+    expect((await fail(404, 10003, (api) => api.deleteChannel('C'))).hint).toContain('Unknown Channel')
+    expect((await fail(404, 10004, (api) => api.findMember('G', 'a'))).hint).toContain('Unknown Guild')
+    const e = await fail(401, undefined, (api) => api.getBotUser())
+    expect(e.hint).toContain('token')
+    expect((await fail(500, 0, (api) => api.getBotUser())).hint).toBeUndefined()
+  })
+
+  test('token never appears in errors', async () => {
+    const e = await fail(403, 50013, (api) => api.deleteChannel('C'))
+    expect(JSON.stringify([e.message, e.hint, e.stack])).not.toContain('SECRET')
+  })
+
+  test('non-JSON error body still throws DiscordApiError', async () => {
+    const f = fake([new Response('<html>', { status: 502, statusText: 'Bad Gateway' })])
+    const e = await createDiscordApi('t', f.impl).getBotUser().catch((x) => x)
+    expect(e).toBeInstanceOf(DiscordApiError)
+    expect(e.status).toBe(502)
+  })
+})
