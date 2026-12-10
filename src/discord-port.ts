@@ -1,4 +1,4 @@
-import { Client, GatewayIntentBits, MessageType, type Message } from 'discord.js'
+import { Client, GatewayIntentBits, MessageType, RESTJSONErrorCodes, Routes, type Message, type REST } from 'discord.js'
 import type { ChatMessage, ChatPort } from './bridge'
 import { renderMentions, type MentionNames } from './mentions'
 
@@ -10,12 +10,37 @@ export function isSystemMessage(m: { system: boolean; type: MessageType }): bool
   return m.system || !PERSON_TYPES.has(m.type)
 }
 
+/**
+ * The bot's own reactions through REST, so neither call needs a cached or fetched message
+ * (the client has no reactions intent, and the cache is empty for older messages).
+ */
+export function ownReactions(rest: Pick<REST, 'put' | 'delete'>) {
+  const route = (chatId: string, messageId: string, emoji: string) =>
+    Routes.channelMessageOwnReaction(chatId, messageId, encodeURIComponent(emoji))
+  return {
+    async react(chatId: string, messageId: string, emoji: string): Promise<void> {
+      await rest.put(route(chatId, messageId, emoji))
+    },
+    /** A message or reaction that is already gone counts as removed. */
+    async unreact(chatId: string, messageId: string, emoji: string): Promise<void> {
+      try {
+        await rest.delete(route(chatId, messageId, emoji))
+      } catch (err) {
+        const code = (err as { code?: number } | null)?.code
+        if (code === RESTJSONErrorCodes.UnknownMessage || code === RESTJSONErrorCodes.UnknownEmoji) return
+        throw err
+      }
+    },
+  }
+}
+
 /** discord.js gateway connection: the ChatPort the bridge posts through, plus incoming messages. */
 export function createDiscordPort(onMessage: (m: ChatMessage) => void, log: (line: string) => void) {
   const client = new Client({
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
   })
   const names = new Map<string, string>()
+  const reactions = ownReactions(client.rest)
 
   async function sendable(chatId: string) {
     const ch = await client.channels.fetch(chatId)
@@ -37,15 +62,8 @@ export function createDiscordPort(onMessage: (m: ChatMessage) => void, log: (lin
       const ch = await sendable(chatId)
       await ch.messages.delete(messageId)
     },
-    async react(chatId, messageId, emoji) {
-      const ch = await sendable(chatId)
-      await ch.messages.react(messageId, emoji)
-    },
-    async unreact(chatId, messageId, emoji) {
-      const ch = await sendable(chatId)
-      const msg = ch.messages.cache.get(messageId) ?? (await ch.messages.fetch(messageId))
-      await msg.reactions.cache.get(emoji)?.users.remove(client.user!.id)
-    },
+    react: (chatId, messageId, emoji) => reactions.react(chatId, messageId, emoji),
+    unreact: (chatId, messageId, emoji) => reactions.unreact(chatId, messageId, emoji),
     async chatName(chatId) {
       const cached = names.get(chatId)
       if (cached) return cached
