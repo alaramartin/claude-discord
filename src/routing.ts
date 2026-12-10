@@ -63,9 +63,13 @@ export function route(msg: InboundMessage, records: SessionRecord[], config: Con
   const isOwner = msg.authorId === config.ownerId
   if (!isOwner && !membersOf(target, records).includes(msg.authorId)) return { drop: 'not a member' }
 
-  if (isPaused(target, records)) return { drop: 'paused' }
-
   const cmd = parseControl(msg.content)
+  if (isPaused(target, records)) {
+    // While cut off, the only thing heard is the owner asking to reconnect.
+    if (cmd?.kind === 'reconnect' && isOwner) return { control: cmd, session: target.name }
+    return { drop: 'paused' }
+  }
+
   if (cmd) {
     if (cmd.kind === 'cutoff' && !isOwner) return { drop: 'cut-off phrase from a non-owner' }
     return { control: cmd, session: target.name }

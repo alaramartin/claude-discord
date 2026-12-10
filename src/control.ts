@@ -4,6 +4,7 @@ import { HOST_LABEL, type Host } from './inbox'
 /** Commands the server handles itself. None of them reach Claude. */
 export type ControlCommand =
   | { kind: 'cutoff' }
+  | { kind: 'reconnect' }
   | { kind: 'mode'; mode: PermissionMode }
   | { kind: 'mode-bypass' }
   | { kind: 'mode-invalid'; raw: string }
@@ -32,11 +33,13 @@ export function parseModeWord(word: string): PermissionMode | 'bypass' | null {
 }
 
 const CUTOFF_RE = /^[/!]?\s*cut\s+off\s+from\s+claude[\s.!?]*$/i
+const RECONNECT_RE = /^(?:[/!]?\s*reconnect\s+to\s+claude[\s.!?]*|[/!]reconnect)$/i
 
 /** Parse a whole message. Returns null for ordinary chat. */
 export function parseControl(content: string): ControlCommand | null {
   const text = content.trim()
   if (CUTOFF_RE.test(text)) return { kind: 'cutoff' }
+  if (RECONNECT_RE.test(text)) return { kind: 'reconnect' }
 
   const m = /^[/!](mode|model|effort|status)(?:\s+([\s\S]*))?$/i.exec(text)
   if (!m) return null
@@ -73,6 +76,8 @@ export type ControlPlan = {
   pauseProject?: string
   /** Fields to write to a session record. An undefined value clears the field. */
   patch?: { name: string; set: Partial<Pick<SessionRecord, 'model' | 'effort' | 'permissionMode'>> }
+  /** Unpause this project and every thread under it. */
+  resumeProject?: string
   /** Background session to relaunch with the new settings after the reply is posted. */
   restart?: string
 }
@@ -80,7 +85,10 @@ export type ControlPlan = {
 export const NOT_OWNER = 'Only the server owner can do that.'
 export const BYPASS_REFUSED = 'Bypass mode is only available from the owner\'s computer.'
 export const CUT_OFF_CONFIRMATION =
-  'Cut off. Claude will not see anything from this channel or its threads, and nothing more from Claude will be posted here. Only the owner can turn it back on, from their own computer.'
+  'Cut off. Claude will not see anything from this channel or its threads, and nothing more from Claude will be posted here. To turn it back on, the owner can send "reconnect to claude" here, or run claude-discord channel on on their computer.'
+export const RECONNECTED =
+  'Reconnected. Claude sees this channel and its threads again. Nothing from the time it was cut off is delivered or posted.'
+export const ALREADY_CONNECTED = 'This channel is already connected to Claude.'
 
 const MODE_LABEL: Record<PermissionMode, string> = {
   auto: 'auto',
@@ -113,7 +121,10 @@ function afterChange(host: Host): { note: string; restart: boolean } {
  * Decide what a control command does. `session` is the session that owns the chat it was sent in;
  * `host` is where that session runs right now.
  */
-export function planControl(cmd: ControlCommand, ctx: { isOwner: boolean; session: SessionRecord; host: Host }): ControlPlan {
+export function planControl(
+  cmd: ControlCommand,
+  ctx: { isOwner: boolean; session: SessionRecord; host: Host; /** The session or its project is cut off. */ paused?: boolean },
+): ControlPlan {
   const { isOwner, session, host } = ctx
   const change = (set: NonNullable<ControlPlan['patch']>['set'], what: string): ControlPlan => {
     const { note, restart } = afterChange(host)
@@ -129,6 +140,8 @@ export function planControl(cmd: ControlCommand, ctx: { isOwner: boolean; sessio
   switch (cmd.kind) {
     case 'cutoff':
       return { pauseProject: projectOf(session), reply: CUT_OFF_CONFIRMATION }
+    case 'reconnect':
+      return ctx.paused ? { resumeProject: projectOf(session), reply: RECONNECTED } : { reply: ALREADY_CONNECTED }
     case 'status': {
       const lines = [
         `Session: ${session.name}${session.kind === 'thread' ? ` (branch of ${session.parent})` : ''}`,

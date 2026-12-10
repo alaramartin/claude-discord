@@ -101,6 +101,25 @@ describe('route', () => {
     expect(route(msg({}), threadPaused, config)).toEqual({ deliverTo: 'alpha' })
   })
 
+  test('while paused only the owner reconnect is heard', () => {
+    const paused = records.map((r) => (r.name === 'alpha' ? { ...r, paused: true } : r))
+    for (const content of ['reconnect to claude', 'Reconnect to Claude.', '/reconnect', '!reconnect']) {
+      expect(route(msg({ content }), paused, config)).toEqual({ control: { kind: 'reconnect' }, session: 'alpha' })
+    }
+    // In a thread with its own session, and in a thread without one.
+    expect(route(msg({ channelId: 'T1', parentId: 'C1', content: '/reconnect' }), paused, config)).toEqual({ control: { kind: 'reconnect' }, session: 'alpha--fix' })
+    expect(route(msg({ channelId: 'T9', parentId: 'C1', content: '/reconnect' }), paused, config)).toEqual({ control: { kind: 'reconnect' }, session: 'alpha' })
+    expect(route(msg({ authorId: 'M1', content: 'reconnect to claude' }), paused, config)).toEqual({ drop: 'paused' })
+    expect(route(msg({ content: 'hello' }), paused, config)).toEqual({ drop: 'paused' })
+    expect(route(msg({ content: '/status' }), paused, config)).toEqual({ drop: 'paused' })
+    expect(route(msg({ authorId: 'STRANGER', content: '/reconnect' }), paused, config)).toEqual({ drop: 'not a member' })
+  })
+
+  test('reconnect when not paused is still a control command', () => {
+    expect(route(msg({ content: '/reconnect' }), records, config)).toEqual({ control: { kind: 'reconnect' }, session: 'alpha' })
+    expect(route(msg({ authorId: 'M1', content: '/reconnect' }), records, config)).toEqual({ control: { kind: 'reconnect' }, session: 'alpha' })
+  })
+
   test('control commands go to the session that owns the chat', () => {
     expect(route(msg({ content: '/mode plan' }), records, config)).toEqual({
       control: { kind: 'mode', mode: 'plan' },

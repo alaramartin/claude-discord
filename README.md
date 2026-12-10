@@ -38,7 +38,7 @@ Then follow [docs/discord-setup.md](docs/discord-setup.md) to make the bot and t
 | `sessions` | Lists Claude sessions you can link: running ones and recent transcripts, with id, where they run, title and folder. |
 | `link [--session <id>] [--name n] [--channel-name n] [--invite handle]... [--history n]` | Creates a private channel for a session, posts its conversation so far (or the last n messages), and tells the session about the channel. Inside a session, `--session` defaults to that session, so you can ask Claude "create a Discord channel for this". Handles that are not in the server yet get a single-use invite link. |
 | `unlink <name>` | Stops mirroring a session and its branches. The channel and the sessions stay. |
-| `branch <name> [--session s] [--from-message id] [--task text]` | Starts a thread in the project channel and a forked background session that answers there, in a git worktree when the folder is a repository. Claude runs this when someone asks for a branch. |
+| `branch <name> [--session s] [--from-message id] [--task text] [--model m] [--effort e] [--mode auto\|edits\|ask\|plan]` | Starts a thread in the project channel and a forked background session that answers there, in a git worktree when the folder is a repository. Model, effort and mode default to the project's; bypass is refused. Claude runs this when someone asks for a branch. |
 | `send <file>... [--text caption] [--outside-project] [--session s]` | Posts images or other files, with an optional caption, to the session's channel (or, for a branch, its thread). Claude runs this when someone asks to see a screenshot or a file. |
 | `prime [--session s]` | Sends the current rules for Discord messages to a linked session again. The prompt is not posted to the channel; Claude's one-line reply is. |
 | `channel invite <handle>` / `channel remove <handle>` | Adds or removes a person. |
@@ -60,7 +60,10 @@ Anyone in a channel (you and the people you added) can talk to Claude there. A f
 | `/mode auto\|edits\|ask\|plan` | owner | Changes the permission mode. `bypass` is always refused. |
 | `/model <name>` | owner | Changes the model. |
 | `/effort low\|medium\|high\|xhigh\|max` | owner | Changes the effort level. |
-| `cut off from claude` | owner | Cuts the project and all its branches off: nothing is delivered and nothing more is posted. Only `claude-discord channel on` on your computer turns it back on. |
+| `cut off from claude` | owner | Cuts the project and all its branches off: nothing is delivered and nothing more is posted. |
+| `reconnect to claude`, `/reconnect` | owner | Turns a cut-off project and all its branches back on. It works in the channel or any of its threads. Messages and replies from the time it was cut off are not delivered or posted. |
+
+While a project is cut off, the bridge ignores everything sent in its channel and threads except the owner's reconnect message; anyone else's reconnect, and `/status`, get no answer. `claude-discord channel on` on your computer also turns it back on.
 
 Settings changes apply at once to a background session (it restarts with the same conversation) and to sessions with nothing running (the next turn uses them). A session open in the desktop app or a terminal keeps its current settings until you switch them there.
 

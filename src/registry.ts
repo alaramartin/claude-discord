@@ -86,10 +86,21 @@ export function threadName(parent: SessionRecord, branch: string, taken: Iterabl
   return uniqueName(`${parent.name}--${slugify(branch)}`, taken)
 }
 
-/** Thread record for a branch of `parent`, inheriting its channel, model, effort and mode. */
+/**
+ * Thread record for a branch of `parent`. It takes the parent's channel, and the parent's model, effort
+ * and mode unless the fork gives its own.
+ */
 export function newThreadRecord(
   parent: SessionRecord,
-  fork: { name: string; threadId: string; claudeSessionId: string; cwd: string },
+  fork: {
+    name: string
+    threadId: string
+    claudeSessionId: string
+    cwd: string
+    model?: string
+    effort?: Effort
+    permissionMode?: PermissionMode
+  },
   now: Date = new Date(),
 ): SessionRecord {
   const { name, threadId } = fork
@@ -103,11 +114,13 @@ export function newThreadRecord(
     threadId,
     members: [],
     paused: false,
-    permissionMode: parent.permissionMode,
+    permissionMode: fork.permissionMode ?? parent.permissionMode,
     createdAt: now.toISOString(),
   }
-  if (parent.model) rec.model = parent.model
-  if (parent.effort) rec.effort = parent.effort
+  const model = fork.model ?? parent.model
+  const effort = fork.effort ?? parent.effort
+  if (model) rec.model = model
+  if (effort) rec.effort = effort
   return rec
 }
 

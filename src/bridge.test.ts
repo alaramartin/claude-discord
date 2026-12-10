@@ -3,7 +3,7 @@ import { join } from 'path'
 import { cleanName, createBridge, formatInbound, neutralise, WAITING_NOTICE, type ChatMessage } from './bridge'
 import { openRegistry, type Registry } from './registry'
 import { entry, fakeChat, fakeClaudeHome, fakeRunner, record, tempDir } from './testing'
-import { CUT_OFF_CONFIRMATION, NOT_OWNER } from './control'
+import { ALREADY_CONNECTED, CUT_OFF_CONFIRMATION, NOT_OWNER, RECONNECTED } from './control'
 
 const GUILD = 'G'
 const OWNER = 'OWNER'
@@ -228,6 +228,42 @@ describe('control commands', () => {
     await t.bridge.idle()
     expect(t.calls).toEqual([])
     expect(t.posted.length).toBe(1)
+  })
+
+  test('the owner reconnects from a thread: whole project back on, nothing from the paused time', async () => {
+    const t = setup()
+    await t.bridge.poll()
+    await t.bridge.handleMessage(msg({ content: 'cut off from claude' }))
+    await t.bridge.handleMessage(msg({ content: 'while paused' }))
+    await t.bridge.handleMessage(msg({ authorId: 'M1', content: 'reconnect to claude' }))
+    await t.bridge.handleMessage(msg({ content: '/status' }))
+    home.append(SID, [entry.prompt('typed while paused'), entry.reply('reply while paused')])
+    await t.bridge.poll()
+    expect(reg.get('proj')!.paused).toBe(true)
+
+    await t.bridge.handleMessage(msg({ chatId: 'T1', parentId: 'C1', content: 'Reconnect to Claude!' }))
+    expect(reg.get('proj')!.paused).toBe(false)
+    expect(reg.get('proj--fix')!.paused).toBe(false)
+    await t.bridge.poll()
+    home.append(SID, [entry.reply('after reconnect')])
+    await t.bridge.poll()
+    await t.bridge.handleMessage(msg({ content: 'hello again' }))
+    await t.bridge.idle()
+
+    expect(t.posted).toEqual([
+      { chatId: 'C1', text: CUT_OFF_CONFIRMATION },
+      { chatId: 'T1', text: RECONNECTED },
+      { chatId: 'C1', text: 'after reconnect' },
+    ])
+    expect(t.calls.map((c) => (c.opts as any).prompt)).toEqual(['[Discord #proj · Alara (owner)] hello again'])
+  })
+
+  test('reconnect when connected, and from a member', async () => {
+    const t = setup()
+    await t.bridge.handleMessage(msg({ content: '/reconnect' }))
+    await t.bridge.handleMessage(msg({ authorId: 'M1', content: '!reconnect' }))
+    expect(t.posted.map((p) => p.text)).toEqual([ALREADY_CONNECTED, NOT_OWNER])
+    expect(t.calls).toEqual([])
   })
 
   test('/mode on a background session restarts it with the new settings', async () => {

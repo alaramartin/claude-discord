@@ -196,9 +196,12 @@ export function createBridge(deps: BridgeDeps) {
     if (!session) return
     const proc = live(session)
     const host = hostOf(proc)
-    const plan = planControl(cmd, { isOwner: msg.authorId === ownerId, session, host })
+    const plan = planControl(cmd, { isOwner: msg.authorId === ownerId, session, host, paused: isPaused(session, registry.list()) })
     if (plan.pauseProject) {
       for (const r of setProjectPaused(registry.list(), plan.pauseProject, true)) registry.put(r)
+    }
+    if (plan.resumeProject) {
+      for (const r of setProjectPaused(registry.list(), plan.resumeProject, false)) registry.put(r)
     }
     const updated = plan.patch ? registry.update(plan.patch.name, plan.patch.set) : session
     if (plan.reply) await chat.send(msg.chatId, plan.reply)

@@ -5,6 +5,8 @@ import {
   NOT_OWNER,
   BYPASS_REFUSED,
   CUT_OFF_CONFIRMATION,
+  RECONNECTED,
+  ALREADY_CONNECTED,
   type ControlCommand,
 } from './control'
 import type { SessionRecord } from './registry'
@@ -48,6 +50,13 @@ describe('parseControl', () => {
     ['  CUT OFF FROM CLAUDE.  ', { kind: 'cutoff' }],
     ['/cut off from claude', { kind: 'cutoff' }],
     ['!cut off from claude', { kind: 'cutoff' }],
+    ['reconnect to claude', { kind: 'reconnect' }],
+    ['  Reconnect to Claude!  ', { kind: 'reconnect' }],
+    ['/reconnect', { kind: 'reconnect' }],
+    ['!RECONNECT', { kind: 'reconnect' }],
+    ['/reconnect now', null],
+    ['reconnect', null],
+    ['please reconnect to claude', null],
     ['please cut off from claude', null],
     ['cut off from claude now', null],
     ['hello', null],
@@ -152,7 +161,17 @@ describe('planControl', () => {
   test('cut-off from owner pauses the project, also from a thread', () => {
     expect(planControl({ kind: 'cutoff' }, owner)).toEqual({ pauseProject: 'alpha', reply: CUT_OFF_CONFIRMATION })
     expect(planControl({ kind: 'cutoff' }, { isOwner: true, session: threadSession, host: 'none' }).pauseProject).toBe('alpha')
-    expect(CUT_OFF_CONFIRMATION).toContain('own computer')
+    expect(CUT_OFF_CONFIRMATION).toContain('the owner can send "reconnect to claude" here, or run claude-discord channel on')
+  })
+
+  test('reconnect: owner unpauses a paused project, even from a thread', () => {
+    expect(planControl({ kind: 'reconnect' }, { ...owner, paused: true })).toEqual({ resumeProject: 'alpha', reply: RECONNECTED })
+    expect(planControl({ kind: 'reconnect' }, { isOwner: true, session: threadSession, host: 'none', paused: true }).resumeProject).toBe('alpha')
+  })
+
+  test('reconnect when not paused, and from a non-owner', () => {
+    expect(planControl({ kind: 'reconnect' }, owner)).toEqual({ reply: ALREADY_CONNECTED })
+    expect(planControl({ kind: 'reconnect' }, member)).toEqual({ reply: NOT_OWNER })
   })
 
   test('cut-off from a non-owner does nothing at all', () => {

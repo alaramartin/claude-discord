@@ -122,6 +122,38 @@ describe('branch', () => {
   })
 })
 
+describe('branch settings', () => {
+  function ready() {
+    claude.write(SID, [entry.reply('x')])
+    const t = setup({ env: { CLAUDE_CODE_SESSION_ID: SID } })
+    t.reg.writeConfig({ guildId: GUILD, ownerId: OWNER })
+    t.reg.put(record('docs', { claudeSessionId: SID, channelId: 'CH1', model: 'haiku', effort: 'low' }))
+    return t
+  }
+
+  test('--model, --effort and --mode reach the fork and the thread record', async () => {
+    const t = ready()
+    expect(await t.run('branch', 'big', '--model', 'opus', '--effort', 'high', '--mode', 'edits')).toBe(0)
+    expect(t.runs.find((r) => r.fn === 'fork')!.opts).toMatchObject({ model: 'opus', effort: 'high', mode: 'acceptEdits' })
+    expect(t.reg.get('docs--big')).toMatchObject({ model: 'opus', effort: 'high', permissionMode: 'acceptEdits' })
+  })
+
+  test('defaults come from the parent', async () => {
+    const t = ready()
+    expect(await t.run('branch', 'small')).toBe(0)
+    expect(t.reg.get('docs--small')).toMatchObject({ model: 'haiku', effort: 'low', permissionMode: 'auto' })
+  })
+
+  test('bad values and bypass are refused before anything is created', async () => {
+    const t = ready()
+    expect(await t.run('branch', 'x', '--mode', 'bypass')).toBe(1)
+    expect(await t.run('branch', 'x', '--effort', 'huge')).toBe(1)
+    expect(t.lines.at(-1)).toContain('unknown effort')
+    expect(t.runs).toEqual([])
+    expect(t.apiCalls.filter((c) => c.fn === 'createThread')).toEqual([])
+  })
+})
+
 describe('channel membership and pausing', () => {
   function ready(members: Member[] = []) {
     const t = setup({ env: { CLAUDE_CODE_SESSION_ID: 'sid-alpha--fix' }, members })
