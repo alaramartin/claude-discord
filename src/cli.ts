@@ -1,4 +1,8 @@
 import { join, resolve } from 'path'
+import { createGitHub, type GitHub } from './github'
+import { openTasks } from './tasks'
+import { checkPrUrl } from './task-engine'
+import { expandHome } from './projects'
 import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'fs'
 import { homedir } from 'os'
 import { Glob } from 'bun'
@@ -20,7 +24,7 @@ import { findLive, hostOf, HOST_LABEL, liveSessions } from './inbox'
 import { noteSessionId } from './bridge'
 import { sendToSession } from './send'
 import { branchSession, findRecord, linkSession, primeSession, type LinkDeps } from './link'
-import type { Runner } from './runner'
+import { run, type Runner } from './runner'
 import { readTail, transcriptInfo } from './transcript'
 import { LABEL, logPath, plistPath, plistText } from './launchd'
 
@@ -42,6 +46,7 @@ export type CliDeps = {
   cwd?: string
   /** Temp folders `send` accepts files from; defaults to the system's. */
   tempDirs?: string[]
+  github?: GitHub
   /** Runs the bridge in the foreground; only the real CLI provides it. */
   runBridge?: (token: string) => Promise<void>
 }
@@ -54,7 +59,7 @@ const fail = (msg: string): never => {
 const USAGE = `usage: claude-discord <command>
   setup --guild <server id> --owner <your user id>
   sessions                                  list Claude sessions that can be linked
-  link [--session <id>] [--name n] [--channel-name n] [--invite handle]... [--history n]
+  link [--session <id>] [--name n] [--channel-name n] [--channel <id>] [--invite handle]... [--history n]
   unlink <name>
   branch <name> [--session s] [--from-message id] [--task text] [--model m] [--effort e] [--mode auto|edits|ask|plan] [--adopt <session id>]
   send <file>... [--text caption] [--outside-project] [--session s]
@@ -65,6 +70,11 @@ const USAGE = `usage: claude-discord <command>
   channel off|on [--session s]
   set model|effort|mode <value> [--session s]
   list
+  feedback create [--project <record>] [--name feedback] | feedback list | feedback remove <channel id>
+  ideas create [--name ideas]
+  project add <alias> <path> | project list | project remove <alias>
+  ask "<question>"                          (inside a task session) ask the owner in the task's thread
+  task pr <url> | task list | task retry <message id>
   bridge                                    run the bridge in the foreground
   bridge install | bridge uninstall         run it at login with launchd
 
@@ -147,6 +157,17 @@ async function dispatch(argv: string[], deps: CliDeps): Promise<void> {
     case 'prime':
       await primeSession(linkDeps(deps, reg), sessionKey(p, deps))
       return
+    case 'feedback':
+      return feedback(p, sub, rest[0], deps, reg)
+    case 'ideas':
+      if (sub !== 'create') return fail('usage: claude-discord ideas create [--name ideas]')
+      return ideasCreate(p, deps, reg)
+    case 'project':
+      return projectAlias(sub, rest, deps, reg)
+    case 'ask':
+      return askOwner(p, sub, deps, reg)
+    case 'task':
+      return task(p, sub, rest[0], deps, reg)
     case 'channel':
       switch (sub) {
         case 'invite':
@@ -302,9 +323,142 @@ async function link(p: Parsed, deps: CliDeps, reg: Registry): Promise<void> {
     sessionId: sessionId!,
     name: flag(p, 'name'),
     channelName: flag(p, 'channel-name'),
+    channelId: flag(p, 'channel'),
     invites: p.flags.get('invite') ?? [],
     historyLimit: limit === undefined ? undefined : Number(limit),
   })
+}
+
+async function feedback(p: Parsed, sub: string | undefined, arg: string | undefined, deps: CliDeps, reg: Registry): Promise<void> {
+  const config = needConfig(reg)
+  if (sub === 'list') {
+    if (!config.feedback?.length) return void deps.out('No feedback channels. Create one with: claude-discord feedback create')
+    for (const f of config.feedback) deps.out(`${f.channelId}  project ${f.project}`)
+    return
+  }
+  if (sub === 'remove') {
+    if (!arg) fail('usage: claude-discord feedback remove <channel id>')
+    if (!config.feedback?.some((f) => f.channelId === arg)) fail(`${arg} is not a feedback channel`)
+    reg.writeConfig({ ...config, feedback: config.feedback!.filter((f) => f.channelId !== arg) })
+    return void deps.out(`${arg} is no longer a feedback channel. The Discord channel itself is left as it is.`)
+  }
+  if (sub !== 'create') fail('usage: claude-discord feedback create|list|remove')
+  const project = flag(p, 'project') ?? 'claude-discord'
+  const rec = reg.get(project)
+  if (!rec || rec.kind !== 'project') fail(`no linked project named ${project}; feedback needs one (see claude-discord list)`)
+  if (!rec!.channelId) fail(`${project} has no channel; feedback tasks run in threads there`)
+  const api = deps.makeApi(token(deps))
+  const bot = await api.getBotUser()
+  const ch = await api.createPublicChannel({ guildId: config.guildId, name: flag(p, 'name') ?? 'feedback', botId: bot.id, topic: `Feedback and ideas for ${project}` })
+  reg.writeConfig({ ...config, feedback: [...(config.feedback ?? []), { channelId: ch.id, project }] })
+  await api.sendMessage(
+    ch.id,
+    `Post bug reports and suggestions for ${project} here. Everyone in the server can read and write in this channel. The owner reads them and gives a thumbs up to the ones to work on; those are picked up and turned into pull requests, and the bot's reactions on your message show how far it got.`,
+  )
+  deps.out(`Created #${ch.name} (${ch.id}), open to everyone in the server, for ${project}.`)
+}
+
+async function ideasCreate(p: Parsed, deps: CliDeps, reg: Registry): Promise<void> {
+  const config = needConfig(reg)
+  if (config.ideas) fail(`#ideas already exists (${config.ideas.channelId})`)
+  const api = deps.makeApi(token(deps))
+  const bot = await api.getBotUser()
+  const ch = await api.createPrivateChannel({ guildId: config.guildId, name: flag(p, 'name') ?? 'ideas', botId: bot.id, memberIds: [config.ownerId], topic: 'Things for Claude to do' })
+  reg.writeConfig({ ...config, ideas: { channelId: ch.id } })
+  await api.sendMessage(
+    ch.id,
+    'Write things for Claude to do here, one per message, e.g. `[project] what to do`. Add `(opus)` after the tag to pick a model, or `(note)` to keep a message as a note that nothing acts on.',
+  )
+  deps.out(`Created #${ch.name} (${ch.id}), private to you and the bot.`)
+}
+
+async function projectAlias(sub: string | undefined, rest: string[], deps: CliDeps, reg: Registry): Promise<void> {
+  const config = needConfig(reg)
+  const aliases = { ...(config.aliases ?? {}) }
+  if (sub === 'list') {
+    const rows = Object.entries(aliases)
+    if (!rows.length) return void deps.out('No project aliases.')
+    for (const [a, path] of rows) deps.out(`${a}  ${path}`)
+    return
+  }
+  if (sub === 'add') {
+    const [alias, path] = rest
+    if (!alias || !path) fail('usage: claude-discord project add <alias> <path>')
+    const full = resolve(expandHome(path))
+    if (!existsSync(full)) fail(`no such folder: ${full}`)
+    aliases[alias.toLowerCase()] = full
+    reg.writeConfig({ ...config, aliases })
+    return void deps.out(`[${alias}] now means ${full}.`)
+  }
+  if (sub === 'remove') {
+    const alias = rest[0]?.toLowerCase()
+    if (!alias || !(alias in aliases)) fail(`no alias ${rest[0] ?? ''}`)
+    delete aliases[alias!]
+    reg.writeConfig({ ...config, aliases })
+    return void deps.out(`Removed the alias ${alias}.`)
+  }
+  fail('usage: claude-discord project add|list|remove')
+}
+
+/** The task whose session this command runs in. */
+function taskHere(p: Parsed, deps: CliDeps, reg: Registry) {
+  const key = sessionKey(p, deps)
+  const store = openTasks(deps.home)
+  const rec = findRecord(reg, key)
+  const t = store.list().find((x) => x.sessionId === key || (rec && x.record === rec.name))
+  if (!t) fail('this session is not running a task from #feedback or #ideas')
+  return { store, t: t! }
+}
+
+async function askOwner(p: Parsed, question: string | undefined, deps: CliDeps, reg: Registry): Promise<void> {
+  if (!question?.trim()) fail('usage: claude-discord ask "<question>"')
+  const { store, t } = taskHere(p, deps, reg)
+  store.update(t.id, (x) => {
+    x.state = 'question'
+    x.question = { kind: 'session', text: question!.trim().slice(0, 1800) }
+  })
+  deps.out('Asked the owner in the task thread. End your turn now; the answer arrives as your next message.')
+}
+
+async function task(p: Parsed, sub: string | undefined, arg: string | undefined, deps: CliDeps, reg: Registry): Promise<void> {
+  if (sub === 'pr') {
+    if (!arg) fail('usage: claude-discord task pr <pull request url>')
+    const { store, t } = taskHere(p, deps, reg)
+    const problem = await checkPrUrl(deps.github ?? createGitHub(run), t.project ?? '', arg!)
+    if (problem) fail(problem)
+    store.update(t.id, (x) => {
+      x.prUrl = arg
+      x.state = 'pr'
+      x.question = undefined
+      x.outbox = [...(x.outbox ?? []), `Pull request: ${arg}`]
+    })
+    return void deps.out(`Recorded the pull request ${arg}. The owner reviews it later; nothing else to do.`)
+  }
+  const store = openTasks(deps.home)
+  if (sub === 'list') {
+    const all = store.list()
+    if (!all.length) return void deps.out('No tasks.')
+    const rows = [['MESSAGE', 'FROM', 'STATE', 'PROJECT', 'TASK']]
+    for (const t of all) rows.push([t.id, t.source.kind, t.state, t.project ?? '-', t.text.replace(/\s+/g, ' ').slice(0, 50)])
+    return table(deps, rows)
+  }
+  if (sub === 'retry') {
+    if (!arg) fail('usage: claude-discord task retry <message id>')
+    const t = store.get(arg!)
+    if (!t) fail(`no task for message ${arg}`)
+    if (!['failed', 'closed', 'skipped'].includes(t!.state)) fail(`task ${arg} is ${t!.state}, not failed, closed or skipped`)
+    if (!t!.project) fail(`task ${arg} has no project yet; post the idea again with a [tag]`)
+    store.update(arg!, (x) => {
+      x.state = 'queued'
+      x.attempts = 0
+      x.nudged = false
+      x.failure = undefined
+      x.notBefore = undefined
+      x.prUrl = undefined
+    })
+    return void deps.out(`Task ${arg} is queued again.`)
+  }
+  fail('usage: claude-discord task pr|list|retry')
 }
 
 async function unlink(name: string | undefined, deps: CliDeps, reg: Registry): Promise<void> {

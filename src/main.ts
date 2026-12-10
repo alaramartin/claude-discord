@@ -2,7 +2,11 @@ import { createBridge, type ChatPort } from './bridge'
 import { realDeps, runCli } from './cli'
 import { createDiscordPort } from './discord-port'
 import { homeDir, openRegistry } from './registry'
-import { createRunner } from './runner'
+import { createRunner, run } from './runner'
+import { createDiscordApi } from './discord-api'
+import { createGitHub } from './github'
+import { openTasks } from './tasks'
+import { createTaskEngine, type TaskEngine } from './task-engine'
 import { claudeHome } from './transcript'
 
 const log = (line: string) => process.stdout.write(`${new Date().toISOString()} ${line}\n`)
@@ -23,24 +27,53 @@ async function runBridge(token: string): Promise<void> {
     chatName: (chatId) => ready().chatName(chatId),
     userName: (userId) => ready().userName(userId),
   }
+  const registry = openRegistry(homeDir())
+  const runner = createRunner('claude', { claudeHome: claudeHome(), log })
+  let engine: TaskEngine | null = null
   const bridge = createBridge({
-    registry: openRegistry(homeDir()),
+    registry,
     claudeHome: claudeHome(),
-    runner: createRunner('claude', { claudeHome: claudeHome(), log }),
+    runner,
     chat,
     log,
+    onTurnEnd: (s) => engine?.onTurnEnd(s),
   })
-  const discord = createDiscordPort((m) => {
-    bridge.handleMessage(m).catch((err) => log(`message ${m.id}: ${err}`))
-  }, log)
+  engine = createTaskEngine({
+    registry,
+    tasks: openTasks(homeDir()),
+    api: createDiscordApi(token),
+    chat,
+    runner,
+    github: createGitHub(run),
+    bridge,
+    log,
+  })
+  const discord = createDiscordPort(
+    (m) => {
+      void (async () => {
+        // #ideas, #feedback and task questions first; everything else is routed to sessions.
+        if (await engine!.onMessage(m)) return
+        await bridge.handleMessage(m)
+      })().catch((err) => log(`message ${m.id}: ${err}`))
+    },
+    log,
+    {
+      onReaction: (r) => void engine!.onReaction(r).catch((err) => log(`reaction on ${r.messageId}: ${err}`)),
+      onConnected: () => engine!.sweepSoon(),
+    },
+  )
   port = discord.port
   await discord.login(token)
 
   const timer = setInterval(() => {
     bridge.poll().catch((err) => log(`poll: ${err}`))
   }, 250)
+  const tasksTimer = setInterval(() => {
+    engine!.tick().catch((err) => log(`tasks: ${err}`))
+  }, 2000)
   const stop = () => {
     clearInterval(timer)
+    clearInterval(tasksTimer)
     log('stopping')
     void Promise.resolve(discord.destroy()).finally(() => process.exit(0))
   }

@@ -12,6 +12,41 @@ export const MAX_FILES = 10
 
 export type FileToSend = { path: string; name?: string }
 
+export type ListedMessage = {
+  id: string
+  authorId: string
+  authorName: string
+  authorIsBot: boolean
+  content: string
+  timestamp: string
+  reactions: { emoji: string; me: boolean }[]
+  /** Set when the message is a Discord reply. */
+  replyTo?: string
+}
+
+type RawMessage = {
+  id: string
+  author: { id: string; username: string; global_name?: string | null; bot?: boolean }
+  content: string
+  timestamp: string
+  reactions?: { emoji: { name: string | null; id: string | null }; me: boolean }[]
+  message_reference?: { message_id?: string }
+}
+
+function listed(m: RawMessage): ListedMessage {
+  const out: ListedMessage = {
+    id: m.id,
+    authorId: m.author.id,
+    authorName: m.author.global_name || m.author.username,
+    authorIsBot: !!m.author.bot,
+    content: m.content,
+    timestamp: m.timestamp,
+    reactions: (m.reactions ?? []).map((r) => ({ emoji: r.emoji.id ? `${r.emoji.name}:${r.emoji.id}` : (r.emoji.name ?? ''), me: r.me })),
+  }
+  if (m.message_reference?.message_id) out.replyTo = m.message_reference.message_id
+  return out
+}
+
 export type Member = { id: string; username: string; displayName: string }
 
 export type DiscordApi = {
@@ -38,7 +73,14 @@ export type DiscordApi = {
   ): Promise<{ code: string; url: string }>
   deleteChannel(channelId: string): Promise<void>
   /** Post a plain message. Mentions in the text do not ping anyone. */
-  sendMessage(channelId: string, text: string): Promise<{ id: string }>
+  sendMessage(channelId: string, text: string, opts?: { mentionUserIds?: string[]; replyTo?: string }): Promise<{ id: string }>
+  /** Text channel everyone in the server can view, post and react in. */
+  createPublicChannel(opts: { guildId: string; name: string; botId: string; topic?: string }): Promise<{ id: string; name: string }>
+  getMessage(channelId: string, messageId: string): Promise<ListedMessage>
+  /** Messages newest first: before a message, or after one (then oldest first), at most 100. */
+  listMessages(channelId: string, opts: { before?: string; after?: string; limit?: number }): Promise<ListedMessage[]>
+  /** Ids of the users who reacted with this emoji. */
+  reactionUsers(channelId: string, messageId: string, emoji: string): Promise<string[]>
   /**
    * Post files, with optional text, as one message. Checks the count and size limits before
    * uploading. Mentions in the text do not ping anyone.
@@ -235,12 +277,54 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
       await request('DELETE', `/channels/${channelId}`, { needs: 'Manage Channels' })
     },
 
-    async sendMessage(channelId, text) {
-      const msg = await request<{ id: string }>('POST', `/channels/${channelId}/messages`, {
-        body: { content: text.slice(0, 2000), allowed_mentions: { parse: [] } },
-        needs: 'Send Messages',
-      })
+    async sendMessage(channelId, text, opts = {}) {
+      const body: Record<string, unknown> = {
+        content: text.slice(0, 2000),
+        // Only the users named here are pinged; everything else in the text stays silent.
+        allowed_mentions: { parse: [], users: opts.mentionUserIds ?? [] },
+      }
+      if (opts.replyTo) body.message_reference = { message_id: opts.replyTo, fail_if_not_exists: false }
+      const msg = await request<{ id: string }>('POST', `/channels/${channelId}/messages`, { body, needs: 'Send Messages' })
       return { id: msg.id }
+    },
+
+    async createPublicChannel({ guildId, name, botId, topic }) {
+      const everyone = VIEW_CHANNEL | SEND_MESSAGES | READ_MESSAGE_HISTORY | ADD_REACTIONS
+      const body: Record<string, unknown> = {
+        name: toChannelName(name),
+        type: 0,
+        permission_overwrites: [
+          { id: guildId, type: 0, allow: everyone.toString(), deny: '0' },
+          { id: botId, type: 1, allow: MEMBER_PERMISSIONS.toString(), deny: '0' },
+        ],
+      }
+      if (topic) body.topic = topic.slice(0, 1024)
+      const ch = await request<{ id: string; name: string }>('POST', `/guilds/${guildId}/channels`, {
+        body,
+        needs: 'Manage Channels (and Manage Roles, or every permission being granted, to set overwrites)',
+      })
+      return { id: ch.id, name: ch.name }
+    },
+
+    async getMessage(channelId, messageId) {
+      return listed(await request<RawMessage>('GET', `/channels/${channelId}/messages/${messageId}`, { needs: 'Read Message History' }))
+    },
+
+    async listMessages(channelId, opts) {
+      const q = new URLSearchParams({ limit: String(Math.min(100, Math.max(1, opts.limit ?? 100))) })
+      if (opts.before) q.set('before', opts.before)
+      if (opts.after) q.set('after', opts.after)
+      const raw = await request<RawMessage[]>('GET', `/channels/${channelId}/messages?${q}`, { needs: 'Read Message History' })
+      return raw.map(listed)
+    },
+
+    async reactionUsers(channelId, messageId, emoji) {
+      const users = await request<{ id: string }[]>(
+        'GET',
+        `/channels/${channelId}/messages/${messageId}/reactions/${encodeURIComponent(emoji)}?limit=100`,
+        { needs: 'Read Message History' },
+      )
+      return users.map((u) => u.id)
     },
 
     async sendFiles(channelId, files, text) {

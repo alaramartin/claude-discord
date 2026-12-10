@@ -1,4 +1,4 @@
-import { Client, GatewayIntentBits, MessageType, RESTJSONErrorCodes, Routes, type Message, type REST } from 'discord.js'
+import { Client, GatewayIntentBits, MessageType, Partials, RESTJSONErrorCodes, Routes, type Message, type REST } from 'discord.js'
 import type { ChatMessage, ChatPort } from './bridge'
 import { renderMentions, type MentionNames } from './mentions'
 
@@ -34,10 +34,21 @@ export function ownReactions(rest: Pick<REST, 'put' | 'delete'>) {
   }
 }
 
-/** discord.js gateway connection: the ChatPort the bridge posts through, plus incoming messages. */
-export function createDiscordPort(onMessage: (m: ChatMessage) => void, log: (line: string) => void) {
+export type ReactionEvent = { channelId: string; messageId: string; emoji: string; userId: string }
+
+/**
+ * discord.js gateway connection: the ChatPort the bridge posts through, plus incoming messages and
+ * reactions. `onConnected` runs on every ready and resume, so missed messages can be read.
+ */
+export function createDiscordPort(
+  onMessage: (m: ChatMessage) => void,
+  log: (line: string) => void,
+  events: { onReaction?: (r: ReactionEvent) => void; onConnected?: () => void } = {},
+) {
   const client = new Client({
-    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
+    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildMessageReactions],
+    // Reactions on messages from before the bot started arrive as partials.
+    partials: [Partials.Message, Partials.Channel, Partials.Reaction, Partials.User],
   })
   const names = new Map<string, string>()
   const reactions = ownReactions(client.rest)
@@ -102,6 +113,7 @@ export function createDiscordPort(onMessage: (m: ChatMessage) => void, log: (lin
       authorIsBot: msg.author.bot,
       authorName: msg.member?.displayName ?? msg.author.globalName ?? msg.author.username,
       isSystem: isSystemMessage(msg),
+      ...(msg.reference?.messageId ? { replyTo: msg.reference.messageId } : {}),
       content: renderMentions(msg.content, mentionNames(msg)),
       attachments: [...msg.attachments.values()].map((a) => ({ name: a.name ?? a.id, type: a.contentType, size: a.size, url: a.url })),
     })
@@ -111,7 +123,18 @@ export function createDiscordPort(onMessage: (m: ChatMessage) => void, log: (lin
   })
   client.on('threadUpdate', (_old, th) => names.set(th.id, th.name))
   client.on('error', (err) => log(`discord error: ${err}`))
-  client.once('clientReady', (c) => log(`connected to Discord as ${c.user.tag}`))
+  client.on('messageReactionAdd', (reaction, user) => {
+    const emoji = reaction.emoji.id ? `${reaction.emoji.name}:${reaction.emoji.id}` : (reaction.emoji.name ?? '')
+    events.onReaction?.({ channelId: reaction.message.channelId, messageId: reaction.message.id, emoji, userId: user.id })
+  })
+  client.on('clientReady', (c) => {
+    log(`connected to Discord as ${c.user.tag}`)
+    events.onConnected?.()
+  })
+  client.on('shardResume', () => {
+    log('Discord connection resumed')
+    events.onConnected?.()
+  })
 
   return {
     port,

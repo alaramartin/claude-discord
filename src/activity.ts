@@ -47,6 +47,8 @@ export type ActivityDeps = {
   registry: Registry
   log: (line: string) => void
   now: () => number
+  /** Called when a session's turn ends, however that was noticed. */
+  onTurnEnd?: (session: string) => void
 }
 
 const FINAL = new Set<Square | null>([SQUARE.done, SQUARE.failed, null])
@@ -150,6 +152,11 @@ export function createActivity(deps: ActivityDeps) {
     if (!turn) return
     turns.delete(session)
     if (turn.ref) mark(session, turn.ref, SQUARE.done)
+    try {
+      deps.onTurnEnd?.(session)
+    } catch (err) {
+      fail(`${session}: after turn end`)(err)
+    }
     if (turn.progress && !turn.replied) {
       const text = noReplyText(now() - turn.start)
       const p = turn.progress

@@ -111,6 +111,53 @@ describe('link, sessions, unlink', () => {
   })
 })
 
+describe('task channels', () => {
+  test('feedback create makes a public channel tied to a linked project; ideas create a private one', async () => {
+    const t = setup()
+    t.reg.writeConfig({ guildId: GUILD, ownerId: OWNER })
+    expect(await t.run('feedback', 'create')).toBe(1)
+    expect(t.lines.at(-1)).toContain('no linked project named claude-discord')
+    t.reg.put(record('claude-discord', { channelId: 'CDCH' }))
+    expect(await t.run('feedback', 'create')).toBe(0)
+    const pub = t.apiCalls.find((c) => c.fn === 'createPublicChannel')!.args[0] as any
+    expect(pub).toMatchObject({ guildId: GUILD, name: 'feedback', botId: 'BOT' })
+    expect(t.reg.readConfig()!.feedback).toEqual([{ channelId: 'PUB1', project: 'claude-discord' }])
+    expect(await t.run('ideas', 'create')).toBe(0)
+    expect((t.apiCalls.find((c) => c.fn === 'createPrivateChannel')!.args[0] as any).memberIds).toEqual([OWNER])
+    expect(t.reg.readConfig()!.ideas).toEqual({ channelId: 'CH2' })
+    expect(await t.run('ideas', 'create')).toBe(1)
+    expect(await t.run('feedback', 'list')).toBe(0)
+    expect(t.lines.at(-1)).toBe('PUB1  project claude-discord')
+    expect(await t.run('feedback', 'remove', 'PUB1')).toBe(0)
+    expect(t.reg.readConfig()!.feedback).toEqual([])
+  })
+
+  test('project aliases', async () => {
+    const t = setup()
+    t.reg.writeConfig({ guildId: GUILD, ownerId: OWNER })
+    expect(await t.run('project', 'add', 'Notes', root)).toBe(0)
+    expect(t.reg.readConfig()!.aliases).toEqual({ notes: root })
+    expect(await t.run('project', 'add', 'x', join(root, 'nope'))).toBe(1)
+    expect(await t.run('project', 'list')).toBe(0)
+    expect(t.lines.at(-1)).toBe(`notes  ${root}`)
+    expect(await t.run('project', 'remove', 'notes')).toBe(0)
+    expect(t.reg.readConfig()!.aliases).toEqual({})
+  })
+
+  test('link attaches to an existing channel: --channel, or the one #ideas made for the folder', async () => {
+    claude.write(SID, [{ ...entry.prompt('hi'), cwd: '/work/docs' }, entry.reply('hello')])
+    const t = setup({ env: { CLAUDE_CODE_SESSION_ID: SID } })
+    t.reg.writeConfig({ guildId: GUILD, ownerId: OWNER, projectChannels: { '/work/docs': 'OLD' } })
+    expect(await t.run('link')).toBe(0)
+    expect(t.apiCalls.some((c) => c.fn === 'createPrivateChannel')).toBe(false)
+    const rec = t.reg.list().find((r) => r.claudeSessionId === SID)!
+    expect(rec.channelId).toBe('OLD')
+    expect(await t.run('unlink', rec.name)).toBe(0)
+    expect(await t.run('link', '--channel', 'OTHER')).toBe(0)
+    expect(t.reg.list().find((r) => r.claudeSessionId === SID)!.channelId).toBe('OTHER')
+  })
+})
+
 describe('branch', () => {
   test('runs from inside the project session', async () => {
     claude.write(SID, [entry.reply('x')])

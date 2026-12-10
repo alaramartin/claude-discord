@@ -21,12 +21,21 @@ export type ForkOpts = Settings & {
   worktree?: string
   prompt: string
 }
+export type StartOpts = Settings & {
+  cwd: string
+  name: string
+  /** Git worktree name; omit to work in the folder itself. */
+  worktree?: string
+  prompt: string
+}
 export type RestartOpts = Settings & { jobId: string; sessionId: string; cwd: string; name: string; prompt: string }
 
 /** The `claude` CLI recipes the bridge and CLI use. Tests replace it with a fake. */
 export type Runner = {
   /** One turn in a session with no live process. Appends to the same transcript. */
   headless(opts: HeadlessOpts): Promise<void>
+  /** A new background session (not a fork), in its own worktree when one is named. */
+  start(opts: StartOpts): Promise<{ sessionId: string; jobId: string; cwd: string }>
   /** Background fork of a session. Returns the fork's ids and working directory. */
   fork(opts: ForkOpts): Promise<{ sessionId: string; jobId: string; cwd: string }>
   /**
@@ -64,6 +73,10 @@ export function forkArgs(o: ForkOpts): string[] {
   ]
 }
 
+export function startArgs(o: StartOpts): string[] {
+  return ['--bg', ...(o.worktree ? ['-w', o.worktree] : []), '-n', o.name, ...settingsArgs(o), '--', o.prompt]
+}
+
 export function restartArgs(o: RestartOpts): string[] {
   return ['--bg', '--resume', o.sessionId, '-n', o.name, ...settingsArgs(o), '--', o.prompt]
 }
@@ -86,7 +99,8 @@ export type Agent = { id?: string; sessionId?: string; name?: string; cwd?: stri
 export type ExecResult = { code: number; stdout: string; stderr: string }
 export type Exec = (cmd: string[], cwd: string, timeoutMs?: number) => Promise<ExecResult>
 
-async function run(cmd: string[], cwd: string, timeoutMs = 120_000): Promise<ExecResult> {
+/** Run a command and collect its output. */
+export async function run(cmd: string[], cwd: string, timeoutMs = 120_000): Promise<ExecResult> {
   const proc = Bun.spawn(cmd, { cwd, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
   const timer = setTimeout(() => proc.kill(), timeoutMs)
   const [stdout, stderr, code] = await Promise.all([
@@ -197,6 +211,9 @@ export function createRunner(claude = 'claude', opts: RunnerOpts = {}): Runner {
     },
     async fork(o) {
       return launchBg(forkArgs(o), o.cwd, o.name, Date.now())
+    },
+    async start(o) {
+      return launchBg(startArgs(o), o.cwd, o.name, Date.now())
     },
     /*
      * `claude --bg --resume <id>` with flags starts a copy under a new session id whenever a job record

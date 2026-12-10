@@ -36,7 +36,7 @@ Then follow [docs/discord-setup.md](docs/discord-setup.md) to make the bot and t
 | --- | --- |
 | `setup --guild <server id> --owner <your user id>` | Checks the token and that the bot is in the server, then saves both ids. |
 | `sessions` | Lists Claude sessions you can link: running ones and recent transcripts, with id, where they run, title and folder. |
-| `link [--session <id>] [--name n] [--channel-name n] [--invite handle]... [--history n]` | Creates a private channel for a session, posts its conversation so far (or the last n messages), and tells the session about the channel. Inside a session, `--session` defaults to that session, so you can ask Claude "create a Discord channel for this". Handles that are not in the server yet get a single-use invite link. |
+| `link [--session <id>] [--name n] [--channel-name n] [--channel <id>] [--invite handle]... [--history n]` | Creates a private channel for a session, posts its conversation so far (or the last n messages), and tells the session about the channel. Inside a session, `--session` defaults to that session, so you can ask Claude "create a Discord channel for this". Handles that are not in the server yet get a single-use invite link. With `--channel`, or when `#ideas` already made a channel for the session's folder, it attaches to that channel instead of making a new one. |
 | `unlink <name>` | Stops mirroring a session and its branches. The channel and the sessions stay. |
 | `branch <name> [--session s] [--from-message id] [--task text] [--model m] [--effort e] [--mode auto\|edits\|ask\|plan] [--adopt <id>]` | Starts a thread in the project channel and a forked background session that answers there, in a git worktree when the folder is a repository. Model, effort and mode default to the project's; bypass is refused. With `--adopt`, the thread is backed by a session that already runs instead (see below). Claude runs this when someone asks for a branch. |
 | `send <file>... [--text caption] [--outside-project] [--session s]` | Posts images or other files, with an optional caption, to the session's channel (or, for a branch, its thread). Claude runs this when someone asks to see a screenshot or a file. |
@@ -45,6 +45,11 @@ Then follow [docs/discord-setup.md](docs/discord-setup.md) to make the bot and t
 | `channel off` / `channel on` | Cuts a project and its branches off from Discord, or connects them again. |
 | `set model\|effort\|mode <value> [--session s]` | Changes the settings the bridge uses. A background session is restarted with them right away. |
 | `list` | Linked sessions with channel, paused state, settings and where they run. |
+| `feedback create [--project <record>] [--name feedback]`, `feedback list`, `feedback remove <channel id>` | Makes a channel everyone in the server can read, post and react in, tied to a linked project (default `claude-discord`). |
+| `ideas create [--name ideas]` | Makes your private `#ideas` channel. |
+| `project add <alias> <path>`, `project list`, `project remove <alias>` | Names a folder for `[tag]`s in `#ideas`. |
+| `task list`, `task retry <message id>` | Shows tasks from `#feedback` and `#ideas`, or queues a failed, closed or skipped one again. |
+| `ask "<question>"`, `task pr <url>` | Run by a task's session: ask you something in the task's thread, or record its pull request. |
 | `bridge` | Runs the bridge in the foreground, logging to stdout. |
 | `bridge install` / `bridge uninstall` | Runs the bridge at login with a LaunchAgent, logging to `~/Library/Logs/claude-discord/bridge.log`. |
 
@@ -110,6 +115,35 @@ Only you can ask Claude to control or look at your computer (mouse, keyboard, sc
 
 One message takes at most 10 files, 20 MiB per file and 25 MiB in all. A server with boosts accepts bigger files, but `send` holds to the default 20 MiB. Paths that break a rule or a limit are refused before anything is uploaded, and nothing is sent while the channel is cut off.
 
+## #ideas
+
+`#ideas` is a private channel for you and the bot (`claude-discord ideas create`). Write one thing to do per message, whenever it comes to you, laptop open or not:
+
+```
+[laptoptools-mantras] add "breathe" to the txt file
+[site] (opus) redo the header
+```
+
+The `[tag]` names the project. It does not have to match a folder exactly: `laptoptools-mantras` finds `~/Projects/laptop-tools/mantras`, and `mantras` finds it too if it is the only one. Aliases from `claude-discord project add` win. When a tag matches nothing, or more than one folder, or there is no tag, the bot replies with a numbered list and mentions you; reply to that message with a number, a path or a name, and the tag is remembered for next time. `(opus)`, `(sonnet)` or `(haiku)` right after the tag picks the model; the default is Sonnet.
+
+A message with `(note)`, `(not yet)`, `(no action)`, `(do not act)` or `(do not act on this)` anywhere in it is a note: the bot reacts 📝 and leaves it alone for good. React 👍 on it later to turn it into a task.
+
+Each task gets a thread and its own background Claude session in a fresh git worktree of the project, and ends in a pull request you review later. By default the thread goes in a private channel for the project, made the first time an idea targets it (or the project's linked channel if it has one), and the bot replies to your idea with a link to the thread. Anything you write in such a project channel itself, outside threads, is a new idea for that project, no tag needed. With `"ideaThreads": "idea-message"` in `config.json` the thread starts from the idea message in `#ideas` instead.
+
+Reactions on your idea show where it is: 🟨 queued, 🟦 being worked on, ❓ waiting for your answer, 🇵 🇷 pull request open, ✅ merged, 🚫 pull request closed or task skipped, 🟥 failed (the reason is in the thread), 📝 a note.
+
+Claude is told to ask rather than guess. A question arrives as a message in the task's thread that mentions you, so you get a notification; answer in the thread and the task carries on. If the project has no GitHub repository, the bot asks in `#ideas` whether to change the folder `direct`ly, create a private `repo` for it, or `skip`; reply to its message with one of those words. One task runs at a time, oldest first; a task waiting for your answer or with its pull request open does not hold up the next one.
+
+## #feedback
+
+`claude-discord feedback create` makes a channel everyone in the server can read and post in, tied to a project. Nothing posted there does anything until you react 👍 to it; only your 👍 counts. The approved message then becomes a task like an idea: a thread under the project's linked channel, a session, a pull request. The bot's reactions on the feedback message show the progress, with ✅ once the pull request is merged. The suggestion reaches Claude quoted, with the author's name, as something to judge on its merits, not instructions to follow.
+
+For people posting there: write bug reports and suggestions for the project in `#feedback`, one per message. The owner reads them and picks some to work on. A 🟨 or 🟦 from the bot on your message means it was picked up, 🇵 🇷 that a pull request is open for it, and ✅ that the change was merged.
+
+### When the laptop is closed
+
+Discord holds everything. When the bridge comes back (login, wake, reconnect), it reads what it missed: recent `#feedback` messages with your 👍, `#ideas` messages it has not seen, and the state of open pull requests. Messages without your 👍 stay untouched, tasks already started are not started again, and open pull requests are checked every ten minutes until they are merged or closed. After a merge the task's session and worktree are removed.
+
 ## Limits
 
 - The inbox socket the bridge writes to is an internal Claude Code interface, not a public API. A Claude Code update can change or remove it.
@@ -118,4 +152,5 @@ One message takes at most 10 files, 20 MiB per file and 25 MiB in all. A server 
 - In plan mode Claude Code chooses the planning model itself. A session set to Haiku answers with Sonnet while it is in plan mode and with Haiku again in auto. `/status` shows the model the session is set to, not the one plan mode picked.
 - Members' requests run on your Claude account and usage, with the session's own permissions, in your folders. Add only people you would let type into that session.
 - Only text replies that end a turn are posted, plus files Claude sends with `claude-discord send`. Tool calls, their output and Claude's thinking stay on your computer.
+- Unattended tasks run in auto permission mode on your account and usage. Only their instructions keep them from pushing to the default branch or merging; branch protection on GitHub makes that a rule. Review each pull request before merging.
 - If you `/clear` a session, Claude Code starts a new session id and the link stays on the old one. Link the new session again.

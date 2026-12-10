@@ -37,6 +37,27 @@ export type Config = {
   ownerId: string
   /** Post and edit a progress message during long turns. Default true. */
   progressUpdates?: boolean
+  /** Public channels where anyone posts feedback about a project; the owner's 👍 starts work. */
+  feedback?: { channelId: string; project: string }[]
+  /** The owner's private channel of things to do. */
+  ideas?: { channelId: string }
+  /** Where an idea's thread goes: its project's channel (default) or the idea message in #ideas. */
+  ideaThreads?: 'project-channel' | 'idea-message'
+  /** Channels created for projects that ideas targeted, by project folder. */
+  projectChannels?: Record<string, string>
+  /** Tag aliases for #ideas: tag to project folder. */
+  aliases?: Record<string, string>
+  /** Folders searched for projects, two levels deep. Default ~/Projects. */
+  projectRoots?: string[]
+  /** Tasks running at once. Default 1. */
+  taskConcurrency?: number
+  /** Model for tasks unless an idea names one. Default sonnet. */
+  taskModel?: string
+  /** Effort for task sessions; unset uses Claude Code's default. */
+  taskEffort?: Effort
+  /** How far back a #feedback sweep reads. Defaults 200 messages and 30 days. */
+  sweepMessages?: number
+  sweepDays?: number
 }
 
 /**
@@ -227,9 +248,7 @@ export function openRegistry(home: string): Registry {
     readConfig() {
       const c = readJson(configPath) as Config | null
       if (!c || typeof c.guildId !== 'string' || typeof c.ownerId !== 'string') return null
-      const out: Config = { guildId: c.guildId, ownerId: c.ownerId }
-      if (typeof c.progressUpdates === 'boolean') out.progressUpdates = c.progressUpdates
-      return out
+      return { ...c }
     },
     writeConfig(config) {
       ensureDir(home)

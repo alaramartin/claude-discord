@@ -38,6 +38,8 @@ export type ChatMessage = {
   authorName: string
   /** Discord's own notices (thread created, pins, joins, boosts and so on), never delivered. */
   isSystem?: boolean
+  /** Set when the message is a Discord reply: the message it replies to. */
+  replyTo?: string
   /** Message text, with mentions already turned into names. */
   content: string
   attachments: Attachment[]
@@ -73,6 +75,8 @@ export type BridgeDeps = {
   now?: () => number
   /** How long a session may sit idle, with no transcript growth, before its open turn counts as ended. */
   idleEndMs?: number
+  /** Called when a session's turn ends. */
+  onTurnEnd?: (session: string) => void
   /** How long to wait for a delivered message to show up in the transcript. */
   deliveryTimeoutMs?: number
   /** Poll interval while waiting for a session to leave the "waiting" state, or for delivery. */
@@ -122,7 +126,7 @@ export function createBridge(deps: BridgeDeps) {
 
   const now = deps.now ?? Date.now
   const idleEndMs = deps.idleEndMs ?? 5000
-  const activity = createActivity({ chat, registry, log, now })
+  const activity = createActivity({ chat, registry, log, now, onTurnEnd: (s) => deps.onTurnEnd?.(s) })
   /** Sessions with a headless `claude -p` turn running right now. */
   const headlessRunning = new Set<string>()
   /** Records whose in-flight reactions from an earlier bridge process have been settled. */
@@ -185,12 +189,12 @@ export function createBridge(deps: BridgeDeps) {
    * starts in the moment between that check and the write, Claude Code shows the message to that turn
    * instead; the bridge then sends it again once the session is free, with a note saying so.
    */
-  async function deliver(name: string, chatId: string, text: string, ref: MessageRef): Promise<void> {
+  async function deliver(name: string, chatId: string, text: string, ref?: MessageRef): Promise<void> {
     let body = text
     for (let attempt = 0; ; attempt++) {
       let rec = registry.get(name)
       if (!rec || isPaused(rec, registry.list())) {
-        activity.mark(name, ref, null)
+        if (ref) activity.mark(name, ref, null)
         return
       }
       let proc = live(rec)
@@ -198,7 +202,7 @@ export function createBridge(deps: BridgeDeps) {
         await sleep(pollMs * 5)
         rec = registry.get(name)
         if (!rec || isPaused(rec, registry.list())) {
-          activity.mark(name, ref, null)
+          if (ref) activity.mark(name, ref, null)
           return
         }
         proc = live(rec)
@@ -207,7 +211,7 @@ export function createBridge(deps: BridgeDeps) {
 
       if (!proc) {
         log(`${name}: no live process, running one headless turn`)
-        activity.mark(name, ref, SQUARE.working, { stage: 'working', text: body })
+        if (ref) activity.mark(name, ref, SQUARE.working, { stage: 'working', text: body })
         headlessRunning.add(name)
         try {
           await runner.headless({
@@ -218,9 +222,9 @@ export function createBridge(deps: BridgeDeps) {
             mode: rec.permissionMode,
             prompt: body,
           })
-          activity.mark(name, ref, SQUARE.done)
+          if (ref) activity.mark(name, ref, SQUARE.done)
         } catch (err) {
-          activity.mark(name, ref, SQUARE.failed)
+          if (ref) activity.mark(name, ref, SQUARE.failed)
           throw err
         } finally {
           // The turn's transcript entries (and its end) are picked up by the next poll.
@@ -229,7 +233,7 @@ export function createBridge(deps: BridgeDeps) {
         return
       }
       if (!proc.messagingSocketPath) {
-        activity.mark(name, ref, SQUARE.failed)
+        if (ref) activity.mark(name, ref, SQUARE.failed)
         await chat.send(chatId, 'Could not reach Claude: the session has no inbox. Try again after it restarts.')
         return
       }
@@ -239,19 +243,19 @@ export function createBridge(deps: BridgeDeps) {
         if (path) from = statSync(path).size
       } catch {}
       const msgId = randomUUID()
-      activity.expectPeer(msgId, name, ref)
+      if (ref) activity.expectPeer(msgId, name, ref)
       await inject(proc.messagingSocketPath, body, msgId)
       const outcome = await watchDelivery(rec, path, from, msgId, body)
       if (outcome === 'started') return
-      activity.forgetPeer(msgId, name, ref)
+      if (ref) activity.forgetPeer(msgId, name, ref)
       if (outcome === 'folded' && attempt < 3) {
         log(`${name}: message ${msgId} was shown to a running turn; sending it again once the session is free`)
         body = text + RESENT_NOTE
-        activity.hold(name, ref, body)
+        if (ref) activity.hold(name, ref, body)
         continue
       }
       log(`${name}: message ${msgId} ${outcome === 'folded' ? 'kept being folded into running turns' : 'not seen in the transcript'}`)
-      activity.mark(name, ref, SQUARE.failed)
+      if (ref) activity.mark(name, ref, SQUARE.failed)
       await chat.send(chatId, 'Claude did not pick up that message. It may be stuck; the owner can check on their computer.')
       return
     }
@@ -324,8 +328,9 @@ export function createBridge(deps: BridgeDeps) {
    */
   function tailerStart(rec: SessionRecord): TailerOpts {
     const cursor = registry.getCursor(rec.name)
-    if (cursor || rec.kind !== 'thread' || !rec.parent) return { cursor }
-    const parent = registry.get(rec.parent)
+    if (cursor || rec.kind !== 'thread') return { cursor }
+    // A thread session without a cursor is new: read it from the start, minus what it copied from a parent.
+    const parent = rec.parent ? registry.get(rec.parent) : null
     const parentPath = parent && findTranscript(claudeHome, parent.claudeSessionId)
     const ignore = new Set<string>()
     if (parentPath) for (const e of readEntries(parentPath)) if (typeof e.uuid === 'string') ignore.add(e.uuid)
@@ -461,7 +466,17 @@ export function createBridge(deps: BridgeDeps) {
     await activity.flush()
   }
 
-  return { handleMessage, poll, idle }
+  /**
+   * Give a session a claude-discord message (hidden from Discord by its prefix) through the same
+   * one-at-a-time queue as Discord messages.
+   */
+  function tell(name: string, text: string): void {
+    const rec = registry.get(name)
+    if (!rec) return
+    void enqueue(name, () => deliver(name, rec.threadId ?? rec.channelId!, text))
+  }
+
+  return { handleMessage, poll, idle, tell, live: (r: SessionRecord) => live(r), turnOpen: (name: string) => !!activity.current(name) }
 }
 
 export type Bridge = ReturnType<typeof createBridge>

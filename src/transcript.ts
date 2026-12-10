@@ -41,9 +41,15 @@ export type Item = {
   ts: string
 }
 
-/** Remove <system-reminder> blocks and surrounding whitespace. */
+/**
+ * Remove <system-reminder> blocks, and the tags (not the text) the Claude app wraps pasted text in:
+ * <pasted_content id="…">…</pasted_content id="…">.
+ */
 export function stripReminders(text: string): string {
-  return text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim()
+  return text
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '')
+    .replace(/<\/?pasted_content(?:\s+id="[^"]*")?\s*>/g, '')
+    .trim()
 }
 
 function contentText(content: unknown): string | null {

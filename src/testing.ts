@@ -3,8 +3,9 @@ import { appendFileSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from 
 import { tmpdir } from 'os'
 import { join } from 'path'
 import type { ChatPort } from './bridge'
-import type { DiscordApi, Member } from './discord-api'
-import type { ForkOpts, HeadlessOpts, RestartOpts, Runner } from './runner'
+import type { DiscordApi, ListedMessage, Member } from './discord-api'
+import { compareIds } from './tasks'
+import type { ForkOpts, HeadlessOpts, RestartOpts, Runner, StartOpts } from './runner'
 import type { LiveSession } from './inbox'
 import type { SessionRecord } from './registry'
 
@@ -87,6 +88,7 @@ export function fakeRunner(
   hooks: Partial<{
     headless: (o: HeadlessOpts) => void | Promise<void>
     fork: (o: ForkOpts) => { sessionId: string; jobId: string; cwd: string }
+    start: (o: StartOpts) => { sessionId: string; jobId: string; cwd: string } | Promise<{ sessionId: string; jobId: string; cwd: string }>
     restart: (o: RestartOpts) => { sessionId: string; jobId: string }
   }> = {},
 ) {
@@ -99,6 +101,10 @@ export function fakeRunner(
     async fork(o) {
       calls.push({ fn: 'fork', opts: o })
       return hooks.fork?.(o) ?? { sessionId: 'fork-sid', jobId: 'abcd1234', cwd: `${o.cwd}/.claude/worktrees/${o.worktree ?? ''}` }
+    },
+    async start(o: StartOpts) {
+      calls.push({ fn: 'start', opts: o })
+      return (await hooks.start?.(o)) ?? { sessionId: `start-${o.name}`, jobId: 'beef0001', cwd: o.worktree ? `${o.cwd}/.claude/worktrees/${o.worktree}` : o.cwd }
     },
     async restart(o: RestartOpts) {
       calls.push({ fn: 'restart', opts: o })
@@ -118,6 +124,17 @@ export function fakeApi(members: Member[] = [], failThreadMembers = false) {
   const calls: { fn: string; args: unknown[] }[] = []
   const rec = (fn: string, args: unknown[]) => calls.push({ fn, args })
   let msg = 0
+  let channelN = 0
+  let threadN = 0
+  /** Messages per channel, oldest first, for listMessages and getMessage. */
+  const history = new Map<string, ListedMessage[]>()
+  /** Users who reacted, by "messageId emoji". */
+  const reactors = new Map<string, string[]>()
+  const say = (channelId: string, m: Partial<ListedMessage> & { id: string }) => {
+    const list = history.get(channelId) ?? []
+    list.push({ authorId: 'BOT', authorName: 'clawd', authorIsBot: true, content: '', timestamp: new Date().toISOString(), reactions: [], ...m })
+    history.set(channelId, list)
+  }
   const api: DiscordApi = {
     async getBotUser() {
       rec('getBotUser', [])
@@ -129,7 +146,27 @@ export function fakeApi(members: Member[] = [], failThreadMembers = false) {
     },
     async createPrivateChannel(opts) {
       rec('createPrivateChannel', [opts])
-      return { id: 'CH1', name: opts.name }
+      return { id: `CH${++channelN}`, name: opts.name }
+    },
+    async createPublicChannel(opts) {
+      rec('createPublicChannel', [opts])
+      return { id: `PUB${++channelN}`, name: opts.name }
+    },
+    async getMessage(channelId, messageId) {
+      const m = history.get(channelId)?.find((x) => x.id === messageId)
+      if (!m) throw new Error(`Unknown Message ${messageId}`)
+      return m
+    },
+    async listMessages(channelId, opts) {
+      rec('listMessages', [channelId, opts])
+      const all = history.get(channelId) ?? []
+      const limit = opts.limit ?? 100
+      if (opts.after) return all.filter((m) => compareIds(m.id, opts.after!) > 0).slice(0, limit)
+      const older = opts.before ? all.filter((m) => compareIds(m.id, opts.before!) < 0) : all
+      return older.slice(-limit).reverse()
+    },
+    async reactionUsers(_channelId, messageId, emoji) {
+      return reactors.get(`${messageId} ${emoji}`) ?? []
     },
     async addMember(...a) {
       rec('addMember', a)
@@ -150,7 +187,9 @@ export function fakeApi(members: Member[] = [], failThreadMembers = false) {
     },
     async sendMessage(...a) {
       rec('sendMessage', a)
-      return { id: `M${++msg}` }
+      const id = `9${String(++msg).padStart(17, '0')}`
+      say(a[0], { id, content: a[1] })
+      return { id }
     },
     async sendFiles(channelId, files, text) {
       rec('sendFiles', [channelId, files, text])
@@ -158,7 +197,7 @@ export function fakeApi(members: Member[] = [], failThreadMembers = false) {
     },
     async createThread(channelId, name, from) {
       rec('createThread', [channelId, name, from])
-      return { id: 'TH1', name }
+      return { id: threadN++ === 0 ? 'TH1' : `TH${threadN}`, name }
     },
     async addThreadMember(...a) {
       rec('addThreadMember', a)
@@ -175,7 +214,15 @@ export function fakeApi(members: Member[] = [], failThreadMembers = false) {
       return 'Alara'
     },
   }
-  return { api, calls }
+  /** Put a message in a channel's history, as if someone posted it. */
+  const post = (channelId: string, m: Partial<ListedMessage> & { id: string }) => say(channelId, m)
+  /** Record that users reacted to a message (also shown in its reactions). */
+  const react = (channelId: string, messageId: string, emoji: string, userIds: string[]) => {
+    reactors.set(`${messageId} ${emoji}`, [...(reactors.get(`${messageId} ${emoji}`) ?? []), ...userIds])
+    const m = history.get(channelId)?.find((x) => x.id === messageId)
+    if (m && !m.reactions.some((r) => r.emoji === emoji)) m.reactions.push({ emoji, me: userIds.includes('BOT') })
+  }
+  return { api, calls, post, react, history }
 }
 
 export function record(name: string, extra: Partial<SessionRecord> = {}): SessionRecord {

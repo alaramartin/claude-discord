@@ -108,7 +108,44 @@ describe('requests', () => {
     expect(await createDiscordApi('t', f.impl).sendMessage('C', 'hi')).toEqual({ id: 'm1' })
     expect(f.calls[0].url).toBe(`${BASE}/channels/C/messages`)
     expect(f.calls[0].method).toBe('POST')
-    expect(f.calls[0].body).toEqual({ content: 'hi', allowed_mentions: { parse: [] } })
+    expect(f.calls[0].body).toEqual({ content: 'hi', allowed_mentions: { parse: [], users: [] } })
+  })
+
+  test('sendMessage with a mention of one user and a reply', async () => {
+    const f = fake([json({ id: 'm2' })])
+    await createDiscordApi('t', f.impl).sendMessage('C', '<@U1> which one?', { mentionUserIds: ['U1'], replyTo: 'M0' })
+    expect(f.calls[0].body).toEqual({
+      content: '<@U1> which one?',
+      allowed_mentions: { parse: [], users: ['U1'] },
+      message_reference: { message_id: 'M0', fail_if_not_exists: false },
+    })
+  })
+
+  test('createPublicChannel lets everyone view, post and react', async () => {
+    const f = fake([json({ id: 'P', name: 'feedback' })])
+    await createDiscordApi('t', f.impl).createPublicChannel({ guildId: 'G', name: 'Feedback', botId: 'B' })
+    const everyone = (1n << 10n) | (1n << 11n) | (1n << 16n) | (1n << 6n)
+    expect(f.calls[0].body.permission_overwrites[0]).toEqual({ id: 'G', type: 0, allow: everyone.toString(), deny: '0' })
+    expect(f.calls[0].body.name).toBe('feedback')
+  })
+
+  test('listMessages and reactionUsers', async () => {
+    const raw = {
+      id: '5',
+      author: { id: 'A', username: 'ana', global_name: 'Ana' },
+      content: 'hi',
+      timestamp: 't',
+      reactions: [{ emoji: { name: '👍', id: null }, me: false }, { emoji: { name: 'party', id: '9' }, me: true }],
+      message_reference: { message_id: '4' },
+    }
+    const f = fake([json([raw]), json([{ id: 'OWNER' }])])
+    const api = createDiscordApi('t', f.impl)
+    expect(await api.listMessages('C', { before: '9', limit: 50 })).toEqual([
+      { id: '5', authorId: 'A', authorName: 'Ana', authorIsBot: false, content: 'hi', timestamp: 't', reactions: [{ emoji: '👍', me: false }, { emoji: 'party:9', me: true }], replyTo: '4' },
+    ])
+    expect(f.calls[0].url).toBe(`${BASE}/channels/C/messages?limit=50&before=9`)
+    expect(await api.reactionUsers('C', '5', '👍')).toEqual(['OWNER'])
+    expect(f.calls[1].url).toBe(`${BASE}/channels/C/messages/5/reactions/${encodeURIComponent('👍')}?limit=100`)
   })
 
   test('sendMessage 50013 names Send Messages', async () => {

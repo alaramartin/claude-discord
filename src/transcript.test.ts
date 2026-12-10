@@ -95,6 +95,16 @@ describe('classify desktop shapes', () => {
     expect(history(desktop, 'd-03').map((i) => i.uuid)).toEqual(['d-01', 'd-03'])
   })
 
+  test('pasted text keeps its content but loses the wrapper tags', () => {
+    const e = {
+      type: 'user',
+      uuid: 'p1',
+      origin: { kind: 'human' },
+      message: { role: 'user', content: 'Look at this error:\n<pasted_content id="a1b2">TypeError: x is undefined\n  at foo</pasted_content id="a1b2">\nwhat broke?' },
+    }
+    expect(classify(e)!.text).toBe('Look at this error:\nTypeError: x is undefined\n  at foo\nwhat broke?')
+  })
+
   test('stripReminders', () => {
     expect(stripReminders('<system-reminder>a\nb</system-reminder>\nhi <system-reminder>x</system-reminder>')).toBe('hi')
   })

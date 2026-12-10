@@ -102,6 +102,8 @@ export type LinkOpts = {
   invites?: string[]
   /** Post only the last N history items. */
   historyLimit?: number
+  /** Attach to this existing channel instead of creating one. */
+  channelId?: string
 }
 
 /** Create a channel for an existing Claude session, post its history and tell the session. */
@@ -127,13 +129,25 @@ export async function linkSession(deps: LinkDeps, o: LinkOpts): Promise<SessionR
     else unresolved.push(h)
   }
   const members = [...new Set(resolved.map((r) => r.id).filter((id) => id !== config.ownerId))]
-  const ch = await api.createPrivateChannel({
-    guildId: config.guildId,
-    name: o.channelName ?? name,
-    botId: bot.id,
-    memberIds: [config.ownerId, ...members],
-    topic: `Claude Code session ${name}`,
-  })
+  // An existing channel: the one asked for, or the channel #ideas made for this folder.
+  const existingId = o.channelId ?? config.projectChannels?.[cwd]
+  if (existingId) {
+    const holder = registry.list().find((r) => r.kind === 'project' && r.channelId === existingId)
+    if (holder) throw new Error(`channel ${existingId} already belongs to ${holder.name}`)
+  }
+  let ch: { id: string; name: string }
+  if (existingId) {
+    ch = { id: existingId, name: await api.getChannelName(existingId).catch(() => o.channelName ?? name) }
+    for (const id of members) await api.addMember(existingId, id)
+  } else {
+    ch = await api.createPrivateChannel({
+      guildId: config.guildId,
+      name: o.channelName ?? name,
+      botId: bot.id,
+      memberIds: [config.ownerId, ...members],
+      topic: `Claude Code session ${name}`,
+    })
+  }
 
   const rec: SessionRecord = {
     name,
