@@ -67,9 +67,8 @@ function setup(opts: { live?: boolean; status?: string; kind?: string; entrypoin
     isAlive: () => true,
     pollMs: 5,
     deliveryTimeoutMs: 200,
-    inject: async (_sock, text) => {
+    inject: async (_sock, text, id) => {
       injected.push(text)
-      const id = `msg-${injected.length}`
       if (opts.confirm !== false) home.append(SID, [entry.peer(text, id)])
       return id
     },
@@ -142,8 +141,9 @@ describe('inbound', () => {
     expect(t.posted.length).toBe(1)
   })
 
-  test('strangers, bots and other servers are ignored', async () => {
+  test('strangers, bots, other servers and system messages are ignored', async () => {
     const t = setup()
+    await t.bridge.handleMessage(msg({ isSystem: true, chatId: 'T5', parentId: 'C1', content: 'new-thread' }))
     await t.bridge.handleMessage(msg({ authorId: 'STRANGER' }))
     await t.bridge.handleMessage(msg({ authorIsBot: true }))
     await t.bridge.handleMessage(msg({ guildId: 'OTHER' }))

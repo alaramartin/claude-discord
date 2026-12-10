@@ -9,6 +9,8 @@ export type InboundMessage = {
   isDM?: boolean
   authorId: string
   authorIsBot: boolean
+  /** A notice Discord posts itself (thread created, pin, join, boost, ...) rather than a person's message. */
+  isSystem?: boolean
   content: string
 }
 
@@ -54,6 +56,7 @@ export function isPaused(rec: SessionRecord, records: SessionRecord[]): boolean 
  * and acts only when the session is its own, so exactly one instance handles each message.
  */
 export function route(msg: InboundMessage, records: SessionRecord[], config: Config): Route {
+  if (msg.isSystem) return { drop: 'system message' }
   if (msg.authorIsBot) return { drop: 'bot author' }
   if (msg.isDM) return { drop: 'direct message' }
 

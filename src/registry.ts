@@ -32,7 +32,15 @@ export type SessionRecord = {
   createdAt: string
 }
 
-export type Config = { guildId: string; ownerId: string }
+export type Config = {
+  guildId: string
+  ownerId: string
+  /** Post and edit a progress message during long turns. Default true. */
+  progressUpdates?: boolean
+}
+
+/** A Discord message whose status reaction the bridge has not settled yet. */
+export type Inflight = { chatId: string; messageId: string; emoji: string }
 
 /** State directory: env CLAUDE_DISCORD_HOME, else ~/.claude/channels/claude-discord. */
 export function homeDir(env: Record<string, string | undefined> = process.env): string {
@@ -137,6 +145,9 @@ export type Registry = {
   /** Uuid of the last transcript entry already handled for Discord, kept beside the record. */
   getCursor(name: string): string | null
   setCursor(name: string, uuid: string): void
+  /** Messages with an unsettled status reaction, kept beside the cursor so a restarted bridge can settle them. */
+  getInflight(name: string): Inflight[]
+  setInflight(name: string, list: Inflight[]): void
 }
 
 function ensureDir(dir: string): void {
@@ -204,7 +215,9 @@ export function openRegistry(home: string): Registry {
     readConfig() {
       const c = readJson(configPath) as Config | null
       if (!c || typeof c.guildId !== 'string' || typeof c.ownerId !== 'string') return null
-      return { guildId: c.guildId, ownerId: c.ownerId }
+      const out: Config = { guildId: c.guildId, ownerId: c.ownerId }
+      if (typeof c.progressUpdates === 'boolean') out.progressUpdates = c.progressUpdates
+      return out
     },
     writeConfig(config) {
       ensureDir(home)
@@ -249,6 +262,7 @@ export function openRegistry(home: string): Registry {
     remove(name) {
       rmSync(recordPath(name), { force: true })
       rmSync(cursorPath(name), { force: true })
+      rmSync(cursorPath(name) + '.inflight.json', { force: true })
     },
     getCursor(name) {
       try {
@@ -261,6 +275,20 @@ export function openRegistry(home: string): Registry {
       ensureDir(home)
       ensureDir(cursorsDir)
       writeAtomic(cursorPath(name), uuid + '\n')
+    },
+    getInflight(name) {
+      const list = readJson(cursorPath(name) + '.inflight.json')
+      return Array.isArray(list) ? (list as Inflight[]).filter((i) => i && typeof i.messageId === 'string' && typeof i.chatId === 'string') : []
+    },
+    setInflight(name, list) {
+      const path = cursorPath(name) + '.inflight.json'
+      if (list.length === 0) {
+        rmSync(path, { force: true })
+        return
+      }
+      ensureDir(home)
+      ensureDir(cursorsDir)
+      writeAtomic(path, JSON.stringify(list) + '\n')
     },
   }
   return reg

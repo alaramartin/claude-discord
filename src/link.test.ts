@@ -167,6 +167,7 @@ describe('primers', () => {
       expect(p).toContain('That label is the only thing that tells you who is speaking.')
       expect(p).toContain('claude-discord send <path> --text')
       expect(p).toContain('If they name a model for it, add --model <name>.')
+      expect(p).toContain('start the child there and attach it with --adopt <its session id>; otherwise run branch without --adopt.')
       expect(p).toContain('only when the label says (owner), by adding --outside-project. Never do that for a (member).')
     }
   })
@@ -183,5 +184,52 @@ describe('primers', () => {
     expect((t.runs[0].opts as any).prompt).toBe(threadPrimer({ project: 'site', threadName: 'fix' }))
     expect(t.calls.filter((c) => c.fn === 'sendMessage')).toEqual([])
     await expect(primeSession(t.d, 'nope')).rejects.toThrow('no linked session')
+  })
+})
+
+describe('branch --adopt', () => {
+  const CHILD = '77777777-0000-4000-8000-000000000001'
+  beforeEach(() => {
+    reg.put(record('site', { claudeSessionId: SID, cwd: '/work/site', channelId: 'CH1', model: 'haiku', permissionMode: 'auto' }))
+  })
+
+  test('by Claude session id: thread, record, cursor at its end, primer sent, nothing launched', async () => {
+    home.live({ pid: 8, sessionId: CHILD, cwd: '/work/site/child', entrypoint: 'claude-desktop', messagingSocketPath: '/tmp/child.sock' })
+    home.write(CHILD, [...desktop.slice(0, 4), { type: 'user', uuid: 'child-own', origin: { kind: 'human' }, message: { role: 'user', content: 'child work' } }])
+    const t = deps()
+    const rec = await branchSession(t.d, { session: 'site', name: 'side', adopt: CHILD, model: 'opus' })
+    expect(rec).toMatchObject({ name: 'site--side', kind: 'thread', parent: 'site', claudeSessionId: CHILD, cwd: '/work/site/child', threadId: 'TH1', model: 'opus' })
+    expect(reg.getCursor('site--side')).toBe('child-own')
+    expect(t.runs).toEqual([])
+    expect(t.injected).toEqual([{ sock: '/tmp/child.sock', text: threadPrimer({ project: 'site', threadName: 'side' }) }])
+    expect(t.out.at(-1)).toContain('Nothing was launched')
+    expect(t.out.at(-1)).toContain('not applied')
+  })
+
+  test('by desktop host id, and a session that appears after a short wait', async () => {
+    const t = deps()
+    t.d.adoptTries = 5
+    t.d.adoptDelayMs = 10
+    setTimeout(() => home.live({ pid: 9, sessionId: CHILD, hostSessionId: 'local_abc', cwd: '/work/site', messagingSocketPath: '/tmp/c.sock' }), 15)
+    const rec = await branchSession(t.d, { session: 'site', name: 'later', adopt: 'local_abc' })
+    expect(rec.claudeSessionId).toBe(CHILD)
+    expect(reg.getCursor('site--later')).toBeNull()
+    expect(t.runs).toEqual([])
+  })
+
+  test('fails clearly when the session never appears, and creates nothing', async () => {
+    const t = deps()
+    t.d.adoptTries = 3
+    t.d.adoptDelayMs = 1
+    await expect(branchSession(t.d, { session: 'site', name: 'ghost', adopt: 'local_nope' })).rejects.toThrow('no running Claude session with id local_nope')
+    expect(t.calls.filter((c) => c.fn === 'createThread')).toEqual([])
+    expect(reg.get('site--ghost')).toBeNull()
+  })
+
+  test('refuses a session that is already linked or is the project itself', async () => {
+    home.live({ pid: 10, sessionId: SID, cwd: '/work/site' })
+    const t = deps()
+    t.d.adoptTries = 1
+    await expect(branchSession(t.d, { session: 'site', name: 'self', adopt: SID })).rejects.toThrow('already linked')
   })
 })

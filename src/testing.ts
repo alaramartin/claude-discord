@@ -34,12 +34,44 @@ export function fakeClaudeHome(root: string = tempDir('cd-claude-')) {
 
 export type Posted = { chatId: string; text: string }
 
-export function fakeChat(names: Record<string, string> = {}) {
+/** In-memory Discord: posted messages, edits, deletions and the bot's reactions per message. */
+export function fakeChat(names: Record<string, string> = {}, opts: { failReactions?: boolean } = {}) {
   const posted: Posted[] = []
+  /** Every message the bot posted, by id, with its latest text; deleted ones are marked. */
+  const messages = new Map<string, Posted & { deleted?: boolean; edits: number }>()
+  /** Reaction calls in order, e.g. "m1 +🟨", "m1 -🟨". */
+  const reactionLog: string[] = []
+  /** The bot's reactions currently on each message. */
+  const reactions = new Map<string, string[]>()
+  let n = 0
   const chat: ChatPort = {
     async send(chatId, text) {
       if (text.length > 2000) throw new Error('message over 2000 characters')
       posted.push({ chatId, text })
+      const id = `bot-${++n}`
+      messages.set(id, { chatId, text, edits: 0 })
+      return id
+    },
+    async edit(_chatId, messageId, text) {
+      const m = messages.get(messageId)
+      if (!m || m.deleted) throw new Error(`unknown message ${messageId}`)
+      m.text = text
+      m.edits++
+    },
+    async delete(_chatId, messageId) {
+      const m = messages.get(messageId)
+      if (!m || m.deleted) throw new Error(`unknown message ${messageId}`)
+      m.deleted = true
+    },
+    async react(_chatId, messageId, emoji) {
+      reactionLog.push(`${messageId} +${emoji}`)
+      if (opts.failReactions) throw new Error('Missing Permissions')
+      reactions.set(messageId, [...(reactions.get(messageId) ?? []).filter((e) => e !== emoji), emoji])
+    },
+    async unreact(_chatId, messageId, emoji) {
+      reactionLog.push(`${messageId} -${emoji}`)
+      if (opts.failReactions) throw new Error('Missing Permissions')
+      reactions.set(messageId, (reactions.get(messageId) ?? []).filter((e) => e !== emoji))
     },
     async chatName(chatId) {
       return names[chatId] ?? chatId
@@ -48,7 +80,7 @@ export function fakeChat(names: Record<string, string> = {}) {
       return 'Alara'
     },
   }
-  return { chat, posted }
+  return { chat, posted, messages, reactions, reactionLog }
 }
 
 export function fakeRunner(
@@ -160,4 +192,15 @@ export const entry = {
   peer: (text: string, msgId: string) => ({ type: 'user', uuid: `p-${++n}`, timestamp: new Date().toISOString(), isMeta: true, origin: { kind: 'peer', from: 'claude-discord', msg_id: msgId }, message: { role: 'user', content: `Another Claude session sent a message:\n${text}` } }),
   headless: (text: string) => ({ type: 'user', uuid: `h-${++n}`, timestamp: new Date().toISOString(), promptSource: 'sdk', message: { role: 'user', content: text } }),
   enqueue: (text: string) => ({ type: 'queue-operation', operation: 'enqueue', timestamp: new Date().toISOString(), content: text }),
+  /** Interactive sessions write this after every turn. */
+  turnEnd: () => ({ type: 'system', subtype: 'turn_duration', uuid: `s-${++n}`, timestamp: new Date().toISOString() }),
+  /** Every turn, headless ones included, writes this when it stops. */
+  stopHooks: () => ({ type: 'system', subtype: 'stop_hook_summary', uuid: `s-${++n}`, timestamp: new Date().toISOString() }),
+  /** An assistant line that calls a tool, optionally with text before it. */
+  tool: (name: string, input: object, text?: string) => ({
+    type: 'assistant',
+    uuid: `t-${++n}`,
+    timestamp: new Date().toISOString(),
+    message: { id: `m-${n}`, role: 'assistant', content: [...(text ? [{ type: 'text', text }] : []), { type: 'tool_use', id: `tu-${n}`, name, input }], stop_reason: 'tool_use' },
+  }),
 }

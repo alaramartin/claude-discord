@@ -56,7 +56,7 @@ const USAGE = `usage: claude-discord <command>
   sessions                                  list Claude sessions that can be linked
   link [--session <id>] [--name n] [--channel-name n] [--invite handle]... [--history n]
   unlink <name>
-  branch <name> [--session s] [--from-message id] [--task text] [--model m] [--effort e] [--mode auto|edits|ask|plan]
+  branch <name> [--session s] [--from-message id] [--task text] [--model m] [--effort e] [--mode auto|edits|ask|plan] [--adopt <session id>]
   send <file>... [--text caption] [--outside-project] [--session s]
                                             post images or files to the session's channel or thread
   prime [--session s]                       send the current Discord rules to a linked session again
@@ -317,7 +317,7 @@ async function unlink(name: string | undefined, deps: CliDeps, reg: Registry): P
 }
 
 async function branch(p: Parsed, name: string | undefined, deps: CliDeps, reg: Registry): Promise<void> {
-  if (!name) fail('usage: claude-discord branch <name> [--session s] [--from-message id] [--task text] [--model m] [--effort e] [--mode m]')
+  if (!name) fail('usage: claude-discord branch <name> [--session s] [--from-message id] [--task text] [--model m] [--effort e] [--mode m] [--adopt id]')
   const effort = flag(p, 'effort')
   const mode = flag(p, 'mode')
   await branchSession(linkDeps(deps, reg), {
@@ -328,6 +328,7 @@ async function branch(p: Parsed, name: string | undefined, deps: CliDeps, reg: R
     model: flag(p, 'model'),
     effort: effort === undefined ? undefined : parseEffort(effort),
     mode: mode === undefined ? undefined : parseMode(mode),
+    adopt: flag(p, 'adopt'),
   })
 }
 

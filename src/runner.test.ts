@@ -1,5 +1,9 @@
 import { expect, test } from 'bun:test'
-import { forkArgs, headlessArgs, parseJobId, restartArgs, runningSessionId } from './runner'
+import { describe } from 'bun:test'
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
+import { createRunner, forkArgs, headlessArgs, parseJobId, restartArgs, runningSessionId, type Exec } from './runner'
 import { plistText } from './launchd'
 
 test('headless turn', () => {
@@ -73,4 +77,92 @@ test('runningSessionId takes the newest session with that name started since the
   expect(runningSessionId(agents, 'proj', 99_000)).toBe('NEW')
   expect(runningSessionId(agents, 'proj', 500_000)).toBeNull()
   expect(runningSessionId([{ name: 'proj', startedAt: 100_000 }], 'proj', 99_000)).toBeNull()
+})
+
+describe('restart against a fake claude', () => {
+  type Job = { id: string; sessionId: string; name: string; pid?: number; dirty?: boolean; startedAt?: number }
+
+  function fakeClaude(jobs: Job[], opts: { copyOnResume?: boolean; stopTakes?: number } = {}) {
+    const home = mkdtempSync(join(tmpdir(), 'cd-runner-'))
+    for (const j of jobs) mkdirSync(join(home, 'jobs', j.id), { recursive: true })
+    const log: string[] = []
+    let pollsUntilStopped = opts.stopTakes ?? 0
+    const alivePids = new Set(jobs.map((j) => j.pid).filter((p): p is number => !!p))
+    const present = () => jobs.filter((j) => existsSync(join(home, 'jobs', j.id)))
+    const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' })
+    const exec: Exec = async (cmd) => {
+      const [bin, sub, ...rest] = cmd
+      if (bin === 'git') return { code: 1, stdout: '', stderr: 'not a git repo' }
+      log.push(cmd.slice(1).join(' '))
+      if (sub === 'agents') {
+        if (pollsUntilStopped > 0 && --pollsUntilStopped === 0) alivePids.clear()
+        return ok(JSON.stringify(present().map((j) => ({ id: j.id, sessionId: j.sessionId, name: j.name, startedAt: j.startedAt ?? 0, ...(j.pid && alivePids.has(j.pid) ? { pid: j.pid } : {}) }))))
+      }
+      if (sub === 'stop') {
+        if (!opts.stopTakes) alivePids.clear()
+        return ok(`stopped ${rest[0]}`)
+      }
+      if (sub === 'rm') {
+        const j = present().find((x) => x.id === rest[0])
+        if (j?.dirty) return { code: 1, stdout: `kept ${j.id} — its worktree is still at "/w"\n`, stderr: '' }
+        rmSync(join(home, 'jobs', rest[0]), { recursive: true, force: true })
+        return ok(`removed ${rest[0]}`)
+      }
+      if (sub === '--bg') {
+        const sid = cmd[cmd.indexOf('--resume') + 1]
+        const name = cmd[cmd.indexOf('-n') + 1]
+        const copy = opts.copyOnResume || present().some((j) => j.sessionId === sid)
+        const id = copy ? 'c0ffee00' : sid.slice(0, 8)
+        const job = { id, sessionId: copy ? `${id}-copy` : sid, name, pid: 999, startedAt: Date.now() }
+        const at = jobs.findIndex((j) => j.id === id)
+        if (at >= 0) jobs.splice(at, 1)
+        jobs.push(job)
+        alivePids.add(999)
+        mkdirSync(join(home, 'jobs', id), { recursive: true })
+        return ok(`backgrounded · ${id} · ${name}\n`)
+      }
+      return ok()
+    }
+    const notes: string[] = []
+    const runner = createRunner('claude', { claudeHome: home, exec, sleep: async () => {}, isAlive: (p) => alivePids.has(p), log: (l) => notes.push(l) })
+    return { runner, log, notes, home, present }
+  }
+
+  const opts = { jobId: 'aaaa1111', sessionId: 'aaaa1111-0000-4000-8000-000000000000', cwd: '/w', name: 'proj--b', model: 'haiku', effort: 'low' as const, mode: 'plan' as const, prompt: 'p' }
+
+  test('waits for the old job to exit, removes it, and resumes the same session id with every setting', async () => {
+    const f = fakeClaude([{ id: 'aaaa1111', sessionId: opts.sessionId, name: 'proj--b', pid: 5 }], { stopTakes: 3 })
+    const out = await f.runner.restart(opts)
+    expect(out).toEqual({ sessionId: opts.sessionId, jobId: 'aaaa1111' })
+    const rmAt = f.log.indexOf('rm aaaa1111')
+    expect(f.log.slice(0, rmAt).filter((l) => l.startsWith('agents')).length).toBeGreaterThanOrEqual(3)
+    expect(f.log.find((l) => l.startsWith('--bg'))).toBe(
+      `--bg --resume ${opts.sessionId} -n proj--b --model haiku --effort low --permission-mode plan -- p`,
+    )
+  })
+
+  test('a job kept because of work in its worktree: record dropped, worktree untouched, no copy', async () => {
+    const f = fakeClaude([{ id: 'aaaa1111', sessionId: opts.sessionId, name: 'proj--b', dirty: true }])
+    const out = await f.runner.restart(opts)
+    expect(out.sessionId).toBe(opts.sessionId)
+    expect(f.log.filter((l) => l.startsWith('rm')).length).toBe(1)
+    expect(f.notes.join('\n')).toContain('removing the job record and keeping the worktree')
+    expect(f.present().map((j) => j.id)).toEqual(['aaaa1111'])
+    expect(f.present()[0].pid).toBe(999)
+  })
+
+  test('if a copy still starts, stale stopped records of this session are removed and others kept', async () => {
+    const f = fakeClaude(
+      [
+        { id: 'aaaa1111', sessionId: opts.sessionId, name: 'proj--b' },
+        { id: 'dddd4444', sessionId: opts.sessionId, name: 'proj--b' },
+        { id: 'bbbb2222', sessionId: 'other', name: 'other' },
+      ],
+      { copyOnResume: true },
+    )
+    const out = await f.runner.restart(opts)
+    expect(out).toEqual({ sessionId: 'c0ffee00-copy', jobId: 'c0ffee00' })
+    expect(f.present().map((j) => j.id).sort()).toEqual(['bbbb2222', 'c0ffee00'])
+    expect(f.notes.join('\n')).toContain('removing stale job record dddd4444')
+  })
 })

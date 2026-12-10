@@ -81,6 +81,12 @@ describe('route', () => {
     expect(route(msg({ authorId: 'M2' }), records, config)).toEqual({ drop: 'not a member' })
   })
 
+  test('system messages are dropped, even from the owner in a linked chat', () => {
+    expect(route(msg({ isSystem: true, content: 'my-thread' }), records, config)).toEqual({ drop: 'system message' })
+    expect(route(msg({ isSystem: true, channelId: 'T1', parentId: 'C1', content: 'reconnect to claude' }), records, config)).toEqual({ drop: 'system message' })
+    expect(route(msg({ isSystem: false }), records, config)).toEqual({ deliverTo: 'alpha' })
+  })
+
   test('bot authors are dropped', () => {
     expect(route(msg({ authorIsBot: true }), records, config)).toEqual({ drop: 'bot author' })
   })

@@ -27,7 +27,7 @@ if (!work) {
 
 const NAME = `cdtest-e2e-${Date.now().toString(36)}`
 const claude = claudeHome()
-const runner = createRunner()
+const runner = createRunner('claude', { claudeHome: claudeHome() })
 const sh = (cmd: string[], cwd = work) => {
   const r = Bun.spawnSync(cmd, { cwd, stdout: 'pipe', stderr: 'pipe' })
   return (r.stdout.toString() + r.stderr.toString()).trim()
@@ -69,11 +69,12 @@ async function main() {
     { config, sessionId: main.sessionId, name: NAME },
   )
 
-  const { chat, posted } = fakeChat({ CH1: rec.name, TH1: 'e2e-branch' })
+  const { chat, posted, messages, reactions, reactionLog } = fakeChat({ CH1: rec.name, TH1: 'e2e-branch' })
   const bridge = createBridge({ registry: reg, claudeHome: claude, runner, chat, log: (l) => log(`bridge: ${l}`) })
   const timer = setInterval(() => void bridge.poll().catch((e) => log(`poll: ${e}`)), 250)
+  let msgN = 0
   const msg = (content: string, chatId = 'CH1'): ChatMessage => ({
-    id: String(Date.now()), chatId, parentId: null, guildId: 'G', authorId: 'ANA', authorIsBot: false, authorName: 'Ana', content, attachments: [],
+    id: `discord-${++msgN}`, chatId, parentId: null, guildId: 'G', authorId: 'ANA', authorIsBot: false, authorName: 'Ana', content, attachments: [],
   })
   reg.update(rec.name, { members: ['ANA'] })
 
@@ -85,19 +86,44 @@ async function main() {
 
   await waitPost('the primer reply', (p) => p.chatId === 'CH1')
 
+  /** Wait for a message's square to settle, then check it went through the expected squares in order. */
+  const checkSquares = async (id: string, expected: string[]) => {
+    const final = expected.at(-1)!
+    await waitFor(`${final} on ${id}`, () => reactions.get(id)?.join('') === final, 60_000)
+    const added = reactionLog.filter((l) => l.startsWith(`${id} +`)).map((l) => l.split('+')[1])
+    log(`reactions on ${id}: ${reactionLog.filter((l) => l.startsWith(id + ' ')).map((l) => l.slice(id.length + 1)).join(' ')}`)
+    if (added.join('') !== expected.join('')) throw new Error(`squares on ${id} were ${added.join('')}, expected ${expected.join('')}`)
+  }
+
   log('1. live session: Ana asks through the inbox')
   const n1 = posted.length
-  await bridge.handleMessage(msg('What is 3 + 4? Answer with just the number.'))
+  const m1 = msg('What is 3 + 4? Answer with just the number.')
+  await bridge.handleMessage(m1)
   await waitPost('the answer from the live session', (p) => posted.indexOf(p) >= n1 && /7/.test(p.text))
   await bridge.idle()
+  await checkSquares(m1.id, ['🟨', '🟦', '🟩'])
+
+  log('1b. a turn longer than 30 seconds gets a progress message, deleted when the reply arrives')
+  const nb = posted.length
+  const mb = msg("Use the Bash tool once, with run_in_background false, to run: python3 -c 'import time; time.sleep(40)' && echo done. It is safe. Wait for it to finish in this turn, then reply with exactly: slept")
+  await bridge.handleMessage(mb)
+  await waitPost('the reply after the long turn', (p) => posted.indexOf(p) >= nb && /^\W*slept\W*$/i.test(p.text))
+  await bridge.idle()
+  const progressMsgs = [...messages.values()].filter((m) => m.text.startsWith('⏳') || m.text.includes('without a reply'))
+  for (const p of progressMsgs) log(`progress message (edits ${p.edits}, deleted ${!!p.deleted}): ${JSON.stringify(p.text)}`)
+  if (progressMsgs.length !== 1 || !progressMsgs[0].deleted) throw new Error(`expected one deleted progress message, got ${progressMsgs.length}`)
+  if (/sleep 40/.test(progressMsgs[0].text)) throw new Error('the progress message showed the command')
+  await checkSquares(mb.id, ['🟨', '🟦', '🟩'])
 
   log('2. stopped session: Ana asks again, the bridge runs a headless turn')
   log(sh(['claude', 'stop', main.id], process.cwd()))
   await waitFor('the session to stop', () => !findLive(claude, main.sessionId), 30_000)
   const n2 = posted.length
-  await bridge.handleMessage(msg('What is 10 + 5? Answer with just the number.'))
+  const m2 = msg('What is 10 + 5? Answer with just the number.')
+  await bridge.handleMessage(m2)
   await waitPost('the answer from the headless turn', (p) => posted.indexOf(p) >= n2 && /15/.test(p.text))
   await bridge.idle()
+  await checkSquares(m2.id, ['🟨', '🟦', '🟩'])
 
   log('3. branch: thread plus a forked session in a worktree')
   const branch = await branchSession(
@@ -112,6 +138,7 @@ async function main() {
 
   clearInterval(timer)
   const echoed = posted.filter((p) => p.text.includes('(on their computer)') || p.text.startsWith('[Discord ') || p.text.startsWith('[claude-discord]'))
+  await bridge.idle()
   log(`posted ${posted.length} message(s) in all; echoes of prompts: ${echoed.length}`)
   if (echoed.length) throw new Error(`prompts were echoed: ${JSON.stringify(echoed)}`)
   log('PASS')

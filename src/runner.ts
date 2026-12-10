@@ -1,5 +1,5 @@
-import { existsSync } from 'fs'
-import { dirname, resolve } from 'path'
+import { existsSync, rmSync } from 'fs'
+import { dirname, join, resolve } from 'path'
 import type { Effort, PermissionMode } from './registry'
 
 /** Stored permission mode to the value of `claude --permission-mode`. */
@@ -83,7 +83,10 @@ export function runningSessionId(agents: Agent[], name: string, since: number): 
 
 export type Agent = { id?: string; sessionId?: string; name?: string; cwd?: string; state?: string; status?: string; startedAt?: number }
 
-async function run(cmd: string[], cwd: string, timeoutMs = 120_000): Promise<{ code: number; stdout: string; stderr: string }> {
+export type ExecResult = { code: number; stdout: string; stderr: string }
+export type Exec = (cmd: string[], cwd: string, timeoutMs?: number) => Promise<ExecResult>
+
+async function run(cmd: string[], cwd: string, timeoutMs = 120_000): Promise<ExecResult> {
   const proc = Bun.spawn(cmd, { cwd, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
   const timer = setTimeout(() => proc.kill(), timeoutMs)
   const [stdout, stderr, code] = await Promise.all([
@@ -100,20 +103,20 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 export type Worktree = { root: string; branch: string }
 
 /** Rebuild a removed worktree at `path` on its branch, starting from the repository's current HEAD. */
-export async function restoreWorktree(tree: Worktree, path: string): Promise<void> {
-  const add = await run(['git', '-C', tree.root, 'worktree', 'add', '-b', tree.branch, path], tree.root, 30_000)
+export async function restoreWorktree(tree: Worktree, path: string, exec: Exec = run): Promise<void> {
+  const add = await exec(['git', '-C', tree.root, 'worktree', 'add', '-b', tree.branch, path], tree.root, 30_000)
   if (add.code === 0) return
-  const again = await run(['git', '-C', tree.root, 'worktree', 'add', path, tree.branch], tree.root, 30_000)
+  const again = await exec(['git', '-C', tree.root, 'worktree', 'add', path, tree.branch], tree.root, 30_000)
   if (again.code !== 0) throw new Error(`could not restore the worktree ${path}: ${(again.stderr || add.stderr).trim().split('\n').at(-1) ?? ''}`)
 }
 
 /** The repository and branch behind a linked worktree folder, or null when cwd is not one. */
-async function worktreeOf(cwd: string): Promise<Worktree | null> {
+async function worktreeOf(cwd: string, exec: Exec = run): Promise<Worktree | null> {
   try {
     const [common, top, branch] = await Promise.all([
-      run(['git', '-C', cwd, 'rev-parse', '--git-common-dir'], cwd, 10_000),
-      run(['git', '-C', cwd, 'rev-parse', '--show-toplevel'], cwd, 10_000),
-      run(['git', '-C', cwd, 'branch', '--show-current'], cwd, 10_000),
+      exec(['git', '-C', cwd, 'rev-parse', '--git-common-dir'], cwd, 10_000),
+      exec(['git', '-C', cwd, 'rev-parse', '--show-toplevel'], cwd, 10_000),
+      exec(['git', '-C', cwd, 'branch', '--show-current'], cwd, 10_000),
     ])
     if (common.code !== 0 || top.code !== 0 || !branch.stdout.trim()) return null
     const commonDir = resolve(cwd, common.stdout.trim())
@@ -124,18 +127,57 @@ async function worktreeOf(cwd: string): Promise<Worktree | null> {
   }
 }
 
-export function createRunner(claude = 'claude', opts: { headlessTimeoutMs?: number } = {}): Runner {
-  async function agents(): Promise<Agent[]> {
-    const r = await run([claude, 'agents', '--json'], process.cwd(), 30_000)
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+export type RunnerOpts = {
+  headlessTimeoutMs?: number
+  /** Claude Code's state folder; background job records live in its jobs/ folder. */
+  claudeHome?: string
+  exec?: Exec
+  sleep?: (ms: number) => Promise<void>
+  isAlive?: (pid: number) => boolean
+  log?: (line: string) => void
+}
+
+export function createRunner(claude = 'claude', opts: RunnerOpts = {}): Runner {
+  const exec = opts.exec ?? run
+  const wait = opts.sleep ?? sleep
+  const alive = opts.isAlive ?? pidAlive
+  const log = opts.log ?? (() => {})
+  const here = () => process.cwd()
+
+  async function list(all: boolean): Promise<Agent[]> {
+    const r = await exec([claude, 'agents', '--json', ...(all ? ['--all'] : [])], here(), 30_000)
     try {
       return JSON.parse(r.stdout) as Agent[]
     } catch {
       return []
     }
   }
+  const agents = () => list(false)
+
+  /** Background job record still listed (running or finished). */
+  const listed = async (jobId: string) => (await list(true)).find((a) => a.id === jobId) ?? null
+  const running = (a: Agent | null) => !!a && typeof (a as { pid?: number }).pid === 'number' && alive((a as { pid: number }).pid)
+
+  /**
+   * Remove a finished job's record from Claude Code's job list without touching its worktree. Used
+   * when `claude rm` keeps a job because its worktree has work in it.
+   */
+  function dropJobRecord(jobId: string): void {
+    if (!/^[0-9a-f]{8}$/.test(jobId) || !opts.claudeHome) return
+    rmSync(join(opts.claudeHome, 'jobs', jobId), { recursive: true, force: true })
+  }
 
   async function launchBg(args: string[], cwd: string, name: string, since: number) {
-    const r = await run([claude, ...args], cwd, 60_000)
+    const r = await exec([claude, ...args], cwd, 60_000)
     if (r.code !== 0) throw new Error(`claude --bg failed: ${(r.stderr || r.stdout).trim().split('\n')[0]}`)
     const jobId = parseJobId(r.stdout)
     for (let i = 0; i < 60; i++) {
@@ -143,39 +185,61 @@ export function createRunner(claude = 'claude', opts: { headlessTimeoutMs?: numb
         (a) => (jobId ? a.id === jobId : a.name === name && (a.startedAt ?? 0) >= since - 5000) && a.sessionId,
       )
       if (hit) return { sessionId: hit.sessionId!, jobId: hit.id ?? jobId ?? '', cwd: hit.cwd ?? cwd }
-      await sleep(500)
+      await wait(500)
     }
     throw new Error(`started ${name} but could not find its session id in claude agents`)
   }
 
   return {
     async headless(o) {
-      const r = await run([claude, ...headlessArgs(o)], o.cwd, opts.headlessTimeoutMs ?? 30 * 60_000)
+      const r = await exec([claude, ...headlessArgs(o)], o.cwd, opts.headlessTimeoutMs ?? 30 * 60_000)
       if (r.code !== 0) throw new Error(`claude -p exited ${r.code}: ${(r.stderr || r.stdout).trim().split('\n').at(-1) ?? ''}`)
     },
     async fork(o) {
       return launchBg(forkArgs(o), o.cwd, o.name, Date.now())
     },
+    /*
+     * `claude --bg --resume <id>` with flags starts a copy under a new session id whenever a job record
+     * for that session still exists. `claude rm` keeps the record when the job's worktree has uncommitted
+     * changes or unpushed commits, so the old job must be confirmed gone before relaunching.
+     */
     async restart(o) {
-      const tree = await worktreeOf(o.cwd)
-      await run([claude, 'stop', o.jobId], o.cwd, 30_000)
-      await sleep(2000)
-      await run([claude, 'rm', o.jobId], o.cwd, 30_000)
+      const tree = await worktreeOf(o.cwd, exec)
+      await exec([claude, 'stop', o.jobId], here(), 30_000)
+      for (let i = 0; i < 40 && running(await listed(o.jobId)); i++) await wait(500)
+      for (let i = 0; i < 3 && (await listed(o.jobId)); i++) {
+        const rm = await exec([claude, 'rm', o.jobId], here(), 30_000)
+        if (!(await listed(o.jobId))) break
+        // "kept <id>": the worktree has work in it, and asking again will not change that.
+        if (/^kept\b/m.test(rm.stdout + rm.stderr)) break
+        await wait(2000)
+      }
+      if (await listed(o.jobId)) {
+        log(`${o.name}: claude rm kept job ${o.jobId} (its worktree has work in it); removing the job record and keeping the worktree`)
+        dropJobRecord(o.jobId)
+      }
       // `claude rm` deletes a clean worktree and its branch; put it back so the session resumes in the same folder.
-      if (tree && !existsSync(o.cwd)) await restoreWorktree(tree, o.cwd)
+      if (tree && !existsSync(o.cwd)) await restoreWorktree(tree, o.cwd, exec)
       const since = Date.now()
       const launched = await launchBg(restartArgs(o), o.cwd, o.name, since)
-      const running = runningSessionId(await agents(), o.name, since)
-      return { sessionId: running ?? launched.sessionId, jobId: launched.jobId }
+      const current = runningSessionId(await agents(), o.name, since) ?? launched.sessionId
+      // A copy can still appear if the old record could not be removed; drop stale stopped jobs of this session.
+      for (const a of await list(true)) {
+        if (a.id && a.id !== launched.jobId && a.name === o.name && !running(a) && (a.id === o.jobId || a.sessionId === o.sessionId)) {
+          log(`${o.name}: removing stale job record ${a.id}`)
+          dropJobRecord(a.id)
+        }
+      }
+      return { sessionId: current, jobId: launched.jobId }
     },
     async remove(jobId) {
-      await run([claude, 'stop', jobId], process.cwd(), 30_000)
-      await sleep(2000)
-      await run([claude, 'rm', jobId], process.cwd(), 30_000)
+      await exec([claude, 'stop', jobId], here(), 30_000)
+      await wait(2000)
+      await exec([claude, 'rm', jobId], here(), 30_000)
     },
     async gitRoot(cwd) {
       try {
-        const r = await run(['git', '-C', cwd, 'rev-parse', '--show-toplevel'], cwd, 10_000)
+        const r = await exec(['git', '-C', cwd, 'rev-parse', '--show-toplevel'], cwd, 10_000)
         return r.code === 0 ? r.stdout.trim() || null : null
       } catch {
         return null

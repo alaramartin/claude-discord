@@ -16,13 +16,17 @@ async function runBridge(token: string): Promise<void> {
   }
   const chat: ChatPort = {
     send: (chatId, text) => ready().send(chatId, text),
+    edit: (chatId, messageId, text) => ready().edit(chatId, messageId, text),
+    delete: (chatId, messageId) => ready().delete(chatId, messageId),
+    react: (chatId, messageId, emoji) => ready().react(chatId, messageId, emoji),
+    unreact: (chatId, messageId, emoji) => ready().unreact(chatId, messageId, emoji),
     chatName: (chatId) => ready().chatName(chatId),
     userName: (userId) => ready().userName(userId),
   }
   const bridge = createBridge({
     registry: openRegistry(homeDir()),
     claudeHome: claudeHome(),
-    runner: createRunner(),
+    runner: createRunner('claude', { claudeHome: claudeHome(), log }),
     chat,
     log,
   })
@@ -47,5 +51,5 @@ async function runBridge(token: string): Promise<void> {
 }
 
 export async function main(argv: string[]): Promise<number> {
-  return runCli(argv, realDeps(homeDir(), claudeHome(), createRunner(), runBridge))
+  return runCli(argv, realDeps(homeDir(), claudeHome(), createRunner('claude', { claudeHome: claudeHome() }), runBridge))
 }

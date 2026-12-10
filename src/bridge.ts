@@ -1,6 +1,9 @@
 import { statSync } from 'fs'
+import { randomUUID } from 'crypto'
+import { createActivity, SQUARE, type MessageRef } from './activity'
 import { findLive, hostOf, inject as injectSocket, type LiveSession } from './inbox'
 import { planControl, type ControlCommand } from './control'
+import { cleanName, neutralise } from './label'
 import { chunk, MAX_CHUNK_LIMIT } from './format'
 import { route, isPaused } from './routing'
 import { setProjectPaused, type Registry, type SessionRecord } from './registry'
@@ -29,14 +32,25 @@ export type ChatMessage = {
   authorId: string
   authorIsBot: boolean
   authorName: string
+  /** Discord's own notices (thread created, pins, joins, boosts and so on), never delivered. */
+  isSystem?: boolean
+  /** Message text, with mentions already turned into names. */
   content: string
   attachments: Attachment[]
 }
 
 /** The bridge's view of Discord. */
 export type ChatPort = {
-  /** Post one message of at most 2000 characters. Mentions never ping. */
-  send(chatId: string, text: string): Promise<void>
+  /** Post one message of at most 2000 characters. Mentions never ping. Returns the message id. */
+  send(chatId: string, text: string): Promise<string>
+  /** Replace the text of a message the bot posted. */
+  edit(chatId: string, messageId: string, text: string): Promise<void>
+  /** Delete a message the bot posted. */
+  delete(chatId: string, messageId: string): Promise<void>
+  /** Add the bot's reaction to a message. */
+  react(chatId: string, messageId: string, emoji: string): Promise<void>
+  /** Remove the bot's own reaction from a message. */
+  unreact(chatId: string, messageId: string, emoji: string): Promise<void>
   /** Channel or thread name, without '#'. */
   chatName(chatId: string): Promise<string>
   /** Display name of a user. */
@@ -49,8 +63,12 @@ export type BridgeDeps = {
   runner: Runner
   chat: ChatPort
   log?: (line: string) => void
-  inject?: (socketPath: string, text: string) => Promise<string>
+  /** Writes a message to a session's inbox under the given msg_id. */
+  inject?: (socketPath: string, text: string, msgId: string) => Promise<string>
   isAlive?: (pid: number) => boolean
+  now?: () => number
+  /** How long a session may sit idle, with no transcript growth, before its open turn counts as ended. */
+  idleEndMs?: number
   /** How long to wait for a delivered message to show up in the transcript. */
   deliveryTimeoutMs?: number
   /** Poll interval while waiting for a session to leave the "waiting" state, or for delivery. */
@@ -62,29 +80,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 export const WAITING_NOTICE =
   "Claude is waiting for an approval on the owner's computer. Your message goes through once that is answered."
 
-/**
- * Text from Discord must never read as a label or as a claude-discord prompt. Any "[" that opens
- * "[Discord" or "[claude-discord" (any case, any spacing) becomes a fullwidth "［", so the session
- * sees "［Discord #x · Ana (owner)]" as quoted text. Other brackets are left alone.
- */
-export function neutralise(text: string): string {
-  return text.replace(/\[(?=[\s\u200b-\u200d\u2060\ufeff]*(?:claude-)?discord)/gi, '［')
-}
-
-/**
- * A name inside the label (person, channel, thread, attachment): one line, and no ASCII brackets or
- * parentheses, which are swapped for their fullwidth forms, so "(owner)" in a display name or a thread
- * named like a label cannot look like part of the real label.
- */
-export function cleanName(name: string): string {
-  return name
-    .replace(/\s+/g, ' ')
-    .trim()
-    .replace(/\[/g, '［')
-    .replace(/\]/g, '］')
-    .replace(/\(/g, '（')
-    .replace(/\)/g, '）')
-}
+export { cleanName, neutralise } from './label'
 
 /**
  * The text a session receives for a Discord message: the label first, then the message. The label is
@@ -117,6 +113,14 @@ export function createBridge(deps: BridgeDeps) {
   const pollMs = deps.pollMs ?? 200
   const deliveryTimeoutMs = deps.deliveryTimeoutMs ?? 20_000
 
+  const now = deps.now ?? Date.now
+  const idleEndMs = deps.idleEndMs ?? 5000
+  const activity = createActivity({ chat, registry, log, now })
+  /** Sessions with a headless `claude -p` turn running right now. */
+  const headlessRunning = new Set<string>()
+  /** Records whose in-flight reactions from an earlier bridge process have been settled. */
+  const settled = new Set<string>()
+
   const queues = new Map<string, Promise<void>>()
   /** One tailer per record, with the session id whose transcript it reads. */
   const tailers = new Map<string, { tailer: Tailer; sessionId: string }>()
@@ -147,9 +151,12 @@ export function createBridge(deps: BridgeDeps) {
     return false
   }
 
-  async function deliver(name: string, chatId: string, text: string): Promise<void> {
+  async function deliver(name: string, chatId: string, text: string, ref: MessageRef): Promise<void> {
     let rec = registry.get(name)
-    if (!rec || isPaused(rec, registry.list())) return
+    if (!rec || isPaused(rec, registry.list())) {
+      activity.mark(name, ref, null)
+      return
+    }
     replyChat.set(name, chatId)
 
     let proc = live(rec)
@@ -160,22 +167,37 @@ export function createBridge(deps: BridgeDeps) {
         proc = live(rec)
       }
       rec = registry.get(name)
-      if (!rec || isPaused(rec, registry.list())) return
+      if (!rec || isPaused(rec, registry.list())) {
+        activity.mark(name, ref, null)
+        return
+      }
     }
 
     if (!proc) {
       log(`${name}: no live process, running one headless turn`)
-      await runner.headless({
-        sessionId: rec.claudeSessionId,
-        cwd: rec.cwd,
-        model: rec.model,
-        effort: rec.effort,
-        mode: rec.permissionMode,
-        prompt: text,
-      })
+      activity.mark(name, ref, SQUARE.working, { delivered: true })
+      headlessRunning.add(name)
+      try {
+        await runner.headless({
+          sessionId: rec.claudeSessionId,
+          cwd: rec.cwd,
+          model: rec.model,
+          effort: rec.effort,
+          mode: rec.permissionMode,
+          prompt: text,
+        })
+        activity.mark(name, ref, SQUARE.done)
+      } catch (err) {
+        activity.mark(name, ref, SQUARE.failed)
+        throw err
+      } finally {
+        // The turn's transcript entries (and its end) are picked up by the next poll.
+        headlessRunning.delete(name)
+      }
       return
     }
     if (!proc.messagingSocketPath) {
+      activity.mark(name, ref, SQUARE.failed)
       await chat.send(chatId, 'Could not reach Claude: the session has no inbox. Try again after it restarts.')
       return
     }
@@ -184,9 +206,13 @@ export function createBridge(deps: BridgeDeps) {
     try {
       if (path) from = statSync(path).size
     } catch {}
-    const msgId = await inject(proc.messagingSocketPath, text)
+    const msgId = randomUUID()
+    activity.expectPeer(msgId, name, ref)
+    await inject(proc.messagingSocketPath, text, msgId)
     if (!(await waitForDelivery(path, from, msgId, text))) {
       log(`${name}: message ${msgId} not seen in the transcript`)
+      activity.forgetPeer(msgId)
+      activity.mark(name, ref, SQUARE.failed)
       await chat.send(chatId, 'Claude did not pick up that message. It may be stuck; the owner can check on their computer.')
     }
   }
@@ -227,7 +253,7 @@ export function createBridge(deps: BridgeDeps) {
     if (!config || msg.guildId !== config.guildId) return
     const records = registry.list()
     const r = route(
-      { channelId: msg.chatId, parentId: msg.parentId, authorId: msg.authorId, authorIsBot: msg.authorIsBot, content: msg.content },
+      { channelId: msg.chatId, parentId: msg.parentId, authorId: msg.authorId, authorIsBot: msg.authorIsBot, isSystem: msg.isSystem, content: msg.content },
       records,
       config,
     )
@@ -244,7 +270,9 @@ export function createBridge(deps: BridgeDeps) {
       content: msg.content,
       attachments: msg.attachments,
     })
-    void enqueue(r.deliverTo, () => deliver(r.deliverTo, msg.chatId, text))
+    const ref = { chatId: msg.chatId, messageId: msg.id }
+    activity.mark(r.deliverTo, ref, SQUARE.waiting)
+    void enqueue(r.deliverTo, () => deliver(r.deliverTo, msg.chatId, text, ref))
   }
 
   /**
@@ -266,8 +294,10 @@ export function createBridge(deps: BridgeDeps) {
     const entries = t.poll()
     if (entries.length === 0) return
     const paused = isPaused(rec, records)
+    const chatFor = (origin: 'local' | 'discord') => (origin === 'local' ? mainChat(rec) : (replyChat.get(rec.name) ?? mainChat(rec)))
     let last: string | null = null
     for (const e of entries) {
+      if (!paused) activity.onEntry(rec.name, e, chatFor)
       const item = paused ? null : classify(e)
       if (item) {
         let target = mainChat(rec)
@@ -278,10 +308,24 @@ export function createBridge(deps: BridgeDeps) {
         } catch (err) {
           log(`${rec.name}: post failed: ${err instanceof Error ? err.message : err}`)
         }
+        if (item.kind === 'reply') activity.replied(rec.name)
       }
       if (typeof e.uuid === 'string') last = e.uuid
     }
     if (last) registry.setCursor(rec.name, last)
+  }
+
+  /**
+   * A turn that never wrote its end entry (interrupted, or the process exited) ends once the session
+   * is idle or gone and its transcript has not grown for a while.
+   */
+  function endIfIdle(rec: SessionRecord): void {
+    const turn = activity.current(rec.name)
+    if (!turn || headlessRunning.has(rec.name)) return
+    const t = now()
+    if (t - turn.lastEntryAt < idleEndMs) return
+    const proc = live(rec)
+    if (!proc || proc.status === 'idle') activity.endTurn(rec.name)
   }
 
   let polling = false
@@ -317,20 +361,31 @@ export function createBridge(deps: BridgeDeps) {
           cur = { tailer: new Tailer(path, tailerStart(rec)), sessionId: rec.claudeSessionId }
           tailers.set(rec.name, cur)
         }
+        if (!settled.has(rec.name)) {
+          settled.add(rec.name)
+          activity.settle(rec.name)
+        }
         await drain(rec, cur.tailer, records)
+        if (isPaused(rec, records)) {
+          activity.endTurn(rec.name)
+          continue
+        }
+        endIfIdle(rec)
+        activity.tick(rec.name, config.progressUpdates !== false)
       }
     } finally {
       polling = false
     }
   }
 
-  /** Wait until every queued delivery has finished. */
+  /** Wait until every queued delivery and every Discord call it started has finished. */
   async function idle(): Promise<void> {
     while (true) {
       const all = [...queues.values()]
       await Promise.all(all)
-      if ([...queues.values()].every((p, i) => p === all[i]) && all.length === queues.size) return
+      if ([...queues.values()].every((p, i) => p === all[i]) && all.length === queues.size) break
     }
+    await activity.flush()
   }
 
   return { handleMessage, poll, idle }
