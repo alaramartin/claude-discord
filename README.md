@@ -23,8 +23,10 @@ State lives in `~/.claude/channels/claude-discord/` (set `CLAUDE_DISCORD_HOME` t
 git clone <this repo> ~/Projects/claude-discord
 cd ~/Projects/claude-discord
 bun install
-ln -s "$PWD/bin/claude-discord" /usr/local/bin/claude-discord   # or anywhere on your PATH
+mkdir -p ~/.local/bin && ln -s "$PWD/bin/claude-discord" ~/.local/bin/claude-discord
 ```
+
+`~/.local/bin` must be on your PATH (it is if `claude` runs from your terminal).
 
 Then follow [docs/discord-setup.md](docs/discord-setup.md) to make the bot and the server, run `claude-discord setup`, start the bridge and link your first session.
 

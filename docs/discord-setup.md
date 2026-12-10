@@ -53,8 +53,10 @@ Move the bot's role above any roles you give your friends (Server Settings, Role
 ```sh
 cd ~/Projects/claude-discord
 bun install
-ln -s "$PWD/bin/claude-discord" /usr/local/bin/claude-discord
+mkdir -p ~/.local/bin && ln -s "$PWD/bin/claude-discord" ~/.local/bin/claude-discord
 ```
+
+`~/.local/bin` must be on your PATH (it is if `claude` runs from your terminal).
 
 ## 7. Save the token
 
