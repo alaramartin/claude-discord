@@ -25,6 +25,8 @@ export type DiscordApi = {
     opts?: { maxUses?: number; maxAgeSeconds?: number },
   ): Promise<{ code: string; url: string }>
   deleteChannel(channelId: string): Promise<void>
+  /** Post a plain message. Mentions in the text do not ping anyone. */
+  sendMessage(channelId: string, text: string): Promise<{ id: string }>
 }
 
 export class DiscordApiError extends Error {
@@ -204,6 +206,14 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
 
     async deleteChannel(channelId) {
       await request('DELETE', `/channels/${channelId}`, { needs: 'Manage Channels' })
+    },
+
+    async sendMessage(channelId, text) {
+      const msg = await request<{ id: string }>('POST', `/channels/${channelId}/messages`, {
+        body: { content: text.slice(0, 2000), allowed_mentions: { parse: [] } },
+        needs: 'Send Messages',
+      })
+      return { id: msg.id }
     },
   }
 }

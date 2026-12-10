@@ -1,0 +1,6 @@
+#!/usr/bin/env bun
+import { realDeps, runCli } from '../src/cli'
+import { homeDir } from '../src/registry'
+import { createSessions } from '../src/sessions'
+
+process.exit(await runCli(process.argv.slice(2), realDeps(createSessions(), homeDir())))

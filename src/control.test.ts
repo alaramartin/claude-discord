@@ -1,0 +1,157 @@
+import { describe, expect, test } from 'bun:test'
+import {
+  parseControl,
+  planControl,
+  parsePermissionReply,
+  NOT_OWNER,
+  BYPASS_REFUSED,
+  CUT_OFF_CONFIRMATION,
+  type ControlCommand,
+} from './control'
+import type { SessionRecord } from './registry'
+
+const session: SessionRecord = {
+  name: 'alpha',
+  kind: 'project',
+  cwd: '/p/alpha',
+  channelId: 'C1',
+  members: ['M1'],
+  paused: false,
+  permissionMode: 'auto',
+  model: 'sonnet',
+  effort: 'medium',
+  createdAt: '2026-01-01T00:00:00.000Z',
+}
+const threadSession: SessionRecord = { ...session, name: 'alpha--fix', kind: 'thread', parent: 'alpha', threadId: 'T1' }
+
+describe('parseControl', () => {
+  const cases: [string, ControlCommand | null][] = [
+    ['/mode auto', { kind: 'mode', mode: 'auto' }],
+    ['!mode edits', { kind: 'mode', mode: 'acceptEdits' }],
+    ['/MODE Ask', { kind: 'mode', mode: 'manual' }],
+    ['  !mode plan  ', { kind: 'mode', mode: 'plan' }],
+    ['/mode bypass', { kind: 'mode-bypass' }],
+    ['!mode bypassPermissions', { kind: 'mode-bypass' }],
+    ['/mode', { kind: 'mode-invalid', raw: '' }],
+    ['/mode yolo', { kind: 'mode-invalid', raw: 'yolo' }],
+    ['/model opus', { kind: 'model', model: 'opus' }],
+    ['!model claude-opus-5-5', { kind: 'model', model: 'claude-opus-5-5' }],
+    ['/model', { kind: 'model-missing' }],
+    ['/effort high', { kind: 'effort', effort: 'high' }],
+    ['!EFFORT XHigh', { kind: 'effort', effort: 'xhigh' }],
+    ['/effort max', { kind: 'effort', effort: 'max' }],
+    ['/effort huge', { kind: 'effort-invalid', raw: 'huge' }],
+    ['/status', { kind: 'status' }],
+    ['!Status', { kind: 'status' }],
+    ['cut off from claude', { kind: 'cutoff' }],
+    ['Cut off from Claude!', { kind: 'cutoff' }],
+    ['  CUT OFF FROM CLAUDE.  ', { kind: 'cutoff' }],
+    ['/cut off from claude', { kind: 'cutoff' }],
+    ['!cut off from claude', { kind: 'cutoff' }],
+    ['please cut off from claude', null],
+    ['cut off from claude now', null],
+    ['hello', null],
+    ['/help', null],
+    ['what does /mode do?', null],
+    ['/statusbar', null],
+  ]
+  for (const [input, expected] of cases) {
+    test(JSON.stringify(input), () => expect(parseControl(input)).toEqual(expected))
+  }
+})
+
+describe('planControl', () => {
+  const owner = { isOwner: true, session }
+  const member = { isOwner: false, session }
+
+  test('mode for owner patches, replies and restarts', () => {
+    const plan = planControl({ kind: 'mode', mode: 'plan' }, owner)
+    expect(plan.patch).toEqual({ name: 'alpha', set: { permissionMode: 'plan' } })
+    expect(plan.restart).toBe('alpha')
+    expect(plan.reply).toContain('plan')
+  })
+
+  test('mode to the current mode does nothing but reply', () => {
+    const plan = planControl({ kind: 'mode', mode: 'auto' }, owner)
+    expect(plan.patch).toBeUndefined()
+    expect(plan.restart).toBeUndefined()
+    expect(plan.reply).toContain('Already')
+  })
+
+  test('model and effort for owner', () => {
+    expect(planControl({ kind: 'model', model: 'opus' }, owner)).toMatchObject({
+      patch: { name: 'alpha', set: { model: 'opus' } },
+      restart: 'alpha',
+    })
+    expect(planControl({ kind: 'effort', effort: 'max' }, owner)).toMatchObject({
+      patch: { name: 'alpha', set: { effort: 'max' } },
+      restart: 'alpha',
+    })
+  })
+
+  test('commands in a thread apply to the thread session', () => {
+    const plan = planControl({ kind: 'model', model: 'opus' }, { isOwner: true, session: threadSession })
+    expect(plan.patch?.name).toBe('alpha--fix')
+    expect(plan.restart).toBe('alpha--fix')
+  })
+
+  test('owner-only commands refused for non-owners, nothing changes', () => {
+    const cmds: ControlCommand[] = [
+      { kind: 'mode', mode: 'plan' },
+      { kind: 'mode-bypass' },
+      { kind: 'mode-invalid', raw: 'x' },
+      { kind: 'model', model: 'opus' },
+      { kind: 'model-missing' },
+      { kind: 'effort', effort: 'high' },
+      { kind: 'effort-invalid', raw: 'x' },
+    ]
+    for (const c of cmds) expect(planControl(c, member)).toEqual({ reply: NOT_OWNER })
+  })
+
+  test('bypass is always refused, owner included', () => {
+    expect(planControl({ kind: 'mode-bypass' }, owner)).toEqual({ reply: BYPASS_REFUSED })
+  })
+
+  test('status for anyone', () => {
+    for (const ctx of [owner, member]) {
+      const reply = planControl({ kind: 'status' }, ctx).reply!
+      expect(reply).toContain('alpha')
+      expect(reply).toContain('sonnet')
+      expect(reply).toContain('medium')
+      expect(reply).toContain('auto')
+    }
+    const t = planControl({ kind: 'status' }, { isOwner: false, session: threadSession }).reply!
+    expect(t).toContain('branch of alpha')
+  })
+
+  test('status shows defaults', () => {
+    const bare: SessionRecord = { ...session, model: undefined, effort: undefined, permissionMode: 'manual' }
+    const reply = planControl({ kind: 'status' }, { isOwner: true, session: bare }).reply!
+    expect(reply).toContain('Model: default')
+    expect(reply).toContain('Effort: default')
+    expect(reply).toContain('ask before acting')
+  })
+
+  test('cut-off from owner pauses the project, also from a thread', () => {
+    expect(planControl({ kind: 'cutoff' }, owner)).toEqual({ pauseProject: 'alpha', reply: CUT_OFF_CONFIRMATION })
+    expect(planControl({ kind: 'cutoff' }, { isOwner: true, session: threadSession }).pauseProject).toBe('alpha')
+    expect(CUT_OFF_CONFIRMATION).toContain('own computer')
+  })
+
+  test('cut-off from a non-owner does nothing at all', () => {
+    expect(planControl({ kind: 'cutoff' }, member)).toEqual({})
+  })
+})
+
+describe('parsePermissionReply', () => {
+  test('accepts yes/no with id', () => {
+    expect(parsePermissionReply('yes abcde')).toEqual({ requestId: 'abcde', behavior: 'allow' })
+    expect(parsePermissionReply('Y ABCDE')).toEqual({ requestId: 'abcde', behavior: 'allow' })
+    expect(parsePermissionReply(' no  qwert ')).toEqual({ requestId: 'qwert', behavior: 'deny' })
+  })
+  test('rejects chatter and ids with l', () => {
+    expect(parsePermissionReply('yes')).toBeNull()
+    expect(parsePermissionReply('yes abcde please')).toBeNull()
+    expect(parsePermissionReply('yes hello')).toBeNull()
+  })
+})

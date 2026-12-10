@@ -100,6 +100,20 @@ describe('requests', () => {
     expect(f.calls[0].method).toBe('DELETE')
   })
 
+  test('sendMessage', async () => {
+    const f = fake([json({ id: 'm1', content: 'hi' })])
+    expect(await createDiscordApi('t', f.impl).sendMessage('C', 'hi')).toEqual({ id: 'm1' })
+    expect(f.calls[0].url).toBe(`${BASE}/channels/C/messages`)
+    expect(f.calls[0].method).toBe('POST')
+    expect(f.calls[0].body).toEqual({ content: 'hi', allowed_mentions: { parse: [] } })
+  })
+
+  test('sendMessage 50013 names Send Messages', async () => {
+    const f = fake([json({ code: 50013, message: 'no' }, 403)])
+    const e = await createDiscordApi('t', f.impl).sendMessage('C', 'hi').catch((x) => x)
+    expect(e.hint).toContain('Send Messages')
+  })
+
   test('createInvite defaults and overrides', async () => {
     const f = fake([json({ code: 'abc' }), json({ code: 'def' })])
     const api = createDiscordApi('t', f.impl)

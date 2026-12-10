@@ -1,0 +1,10 @@
+claude-discord
+
+src/server.ts is derived from the Discord channel plugin for Claude Code
+(external_plugins/discord/server.ts in Anthropic's claude-plugins-official
+repository), licensed under the Apache License, Version 2.0. A copy of the
+license is in LICENSE. src/format.ts contains message chunking and attachment
+name handling taken from the same file.
+
+The access model, routing, control commands, branch tool and session handling
+in this repository are original to claude-discord.
