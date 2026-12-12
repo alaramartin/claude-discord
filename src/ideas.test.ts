@@ -5,7 +5,7 @@ import { backoffMs, feedbackDecision, ideaDecision, nextToStart, reactionDiff, t
 
 describe('parseIdea', () => {
   test('tag, model and request', () => {
-    expect(parseIdea('[laptoptools-mantras] add "breathe" to the txt file')).toEqual({ tag: 'laptoptools-mantras', request: 'add "breathe" to the txt file' })
+    expect(parseIdea('[desktools-widgets] add "breathe" to the txt file')).toEqual({ tag: 'desktools-widgets', request: 'add "breathe" to the txt file' })
     expect(parseIdea('[site] (opus) redo the header')).toEqual({ tag: 'site', model: 'opus', request: 'redo the header' })
     expect(parseIdea('(Haiku) fix typos')).toEqual({ model: 'haiku', request: 'fix typos' })
     expect(parseIdea('fix typos (opus)')).toEqual({ request: 'fix typos (opus)' })
@@ -20,7 +20,7 @@ describe('parseIdea', () => {
   })
 
   test('note markers come out when a note becomes a task', () => {
-    expect(stripNoteMarkers('(note) [mantras] someday')).toBe('[mantras] someday')
+    expect(stripNoteMarkers('(note) [widgets] someday')).toBe('[widgets] someday')
     expect(stripNoteMarkers('[site] (not yet) rewrite (opus) it')).toBe('[site] rewrite (opus) it')
   })
 
@@ -32,22 +32,22 @@ describe('parseIdea', () => {
 
 describe('project matching', () => {
   const c = (path: string, via = 'folder'): Candidate => ({ path, via })
-  const folders = [c('/p/laptop-tools'), c('/p/laptop-tools/mantras'), c('/p/laptop-tools/clock'), c('/p/site'), c('/p/old/site'), c('/p/claude-discord', 'claude-discord')]
+  const folders = [c('/p/desk-tools'), c('/p/desk-tools/widgets'), c('/p/desk-tools/clock'), c('/p/site'), c('/p/old/site'), c('/p/claude-discord', 'claude-discord')]
 
   test('tokens in order across the last two components', () => {
-    expect(tagFits('laptoptools-mantras', '/p/laptop-tools/mantras')).toBe(true)
-    expect(tagFits('mantras', '/p/laptop-tools/mantras')).toBe(true)
-    expect(tagFits('Laptop Tools', '/p/laptop-tools')).toBe(true)
-    expect(tagFits('mantras-laptop', '/p/laptop-tools/mantras')).toBe(false)
-    expect(tagFits('clock', '/p/laptop-tools/mantras')).toBe(false)
+    expect(tagFits('desktools-widgets', '/p/desk-tools/widgets')).toBe(true)
+    expect(tagFits('widgets', '/p/desk-tools/widgets')).toBe(true)
+    expect(tagFits('Desk Tools', '/p/desk-tools')).toBe(true)
+    expect(tagFits('widgets-desk', '/p/desk-tools/widgets')).toBe(false)
+    expect(tagFits('clock', '/p/desk-tools/widgets')).toBe(false)
   })
 
   test('one clear winner, exact base name preferred, otherwise options', () => {
-    expect(matchProject('laptoptools-mantras', {}, folders)).toEqual({ winner: '/p/laptop-tools/mantras' })
-    expect(matchProject('mantras', {}, folders)).toEqual({ winner: '/p/laptop-tools/mantras' })
+    expect(matchProject('desktools-widgets', {}, folders)).toEqual({ winner: '/p/desk-tools/widgets' })
+    expect(matchProject('widgets', {}, folders)).toEqual({ winner: '/p/desk-tools/widgets' })
     expect(matchProject('Claude_Discord', {}, folders)).toEqual({ winner: '/p/claude-discord' })
     expect(matchProject('site', {}, folders)).toEqual({ options: ['/p/old/site', '/p/site'] })
-    expect(matchProject('laptop', {}, folders)).toEqual({ options: ['/p/laptop-tools', '/p/laptop-tools/clock', '/p/laptop-tools/mantras'] })
+    expect(matchProject('desk', {}, folders)).toEqual({ options: ['/p/desk-tools', '/p/desk-tools/clock', '/p/desk-tools/widgets'] })
     expect(matchProject('nothing-like-this', {}, folders)).toEqual({ options: [] })
   })
 
@@ -61,7 +61,7 @@ describe('project matching', () => {
     expect(parseProjectAnswer('9', options, {}, folders)).toBeNull()
     expect(parseProjectAnswer('/p/old/site', options, {}, folders)).toBe('/p/old/site')
     expect(parseProjectAnswer('old site', options, {}, folders)).toBe('/p/old/site')
-    expect(parseProjectAnswer('mantras', [], {}, folders)).toBe('/p/laptop-tools/mantras')
+    expect(parseProjectAnswer('widgets', [], {}, folders)).toBe('/p/desk-tools/widgets')
     expect(parseProjectAnswer('???', options, {}, folders)).toBeNull()
   })
 })

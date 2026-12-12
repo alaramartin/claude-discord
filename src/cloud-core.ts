@@ -359,7 +359,7 @@ export function takeSource(
   }
   if (!project.repo) return refuse('no-repo', `${project.name} has no GitHub repository, so it cannot run in the cloud.`)
   if (!isCloudRepo(project.repo, o.config.cloudRepos)) {
-    return refuse('not-attached', `${project.repo} is not attached to the cloud task. Add it to the discord-tasks routine on claude.ai, then run claude-discord cloud repo add ${project.repo}.`)
+    return refuse('not-attached', `${project.repo} is not attached to the cloud task. Add it to the cloud routine on claude.ai, then run claude-discord cloud repo add ${project.repo}.`)
   }
   return { kind: 'fire', project, repo: project.repo, text, ...(model ? { model } : {}) }
 }
@@ -451,7 +451,7 @@ export function fireFailureText(r: Exclude<FireResult, { ok: true }>): string {
       return `the routine allows 30 runs an hour and that is used up${r.retryAfterSec ? `; try again in ${Math.max(1, Math.ceil(r.retryAfterSec / 60))} minute(s)` : ''}.`
     case 'http':
       return r.status === 403
-        ? 'the routine refused it (403). The repository may not be attached to the discord-tasks routine on claude.ai.'
+        ? 'the routine refused it (403). The repository may not be attached to the cloud routine on claude.ai.'
         : `the routine answered ${r.status || 'with an error'}${r.detail ? ` (${r.detail})` : ''}.`
     case 'unknown':
       return `the result is unknown (${r.detail}). A run may have started; check claude.ai/code before trying again.`

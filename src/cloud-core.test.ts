@@ -55,7 +55,7 @@ const config: CheckerConfig = {
   feedback: [{ channelId: '3', project: 'site' }],
   projects: [
     { name: 'site', path: '/u/Projects/site', repo: 'owner/site', channelId: '4', aliases: ['web'], members: [], threads: [] },
-    { name: 'laptop-tools', path: '/u/Projects/laptop-tools/mantras', repo: null, channelId: null, aliases: [], members: [], threads: [] },
+    { name: 'desk-tools', path: '/u/Projects/desk-tools/widgets', repo: null, channelId: null, aliases: [], members: [], threads: [] },
   ],
   cloudRepos: ['Owner/Site'],
 }
@@ -187,11 +187,11 @@ describe('#ideas and #feedback', () => {
   })
   test('take: project, repository and attachment', () => {
     expect(resolveProject('web', config.projects)?.name).toBe('site')
-    expect(resolveProject('laptoptools-mantras', config.projects)?.name).toBe('laptop-tools')
+    expect(resolveProject('desktools-widgets', config.projects)?.name).toBe('desk-tools')
     const fire = takeSource(msg(OWNER, '[site] (opus) add a footer (not yet)', MIN), { from: 'idea', config })
     expect(fire).toMatchObject({ kind: 'fire', repo: 'owner/site', text: 'add a footer', model: 'opus' })
     expect(takeSource(msg(OWNER, '[nothing] x', MIN), { from: 'idea', config })).toMatchObject({ kind: 'refuse', reason: 'project' })
-    expect(takeSource(msg(OWNER, '[mantras] x', MIN), { from: 'idea', config })).toMatchObject({ kind: 'refuse', reason: 'no-repo' })
+    expect(takeSource(msg(OWNER, '[widgets] x', MIN), { from: 'idea', config })).toMatchObject({ kind: 'refuse', reason: 'no-repo' })
     const notAttached = { ...config, cloudRepos: [] }
     expect(takeSource(msg(OWNER, '[site] x', MIN), { from: 'idea', config: notAttached })).toMatchObject({ kind: 'refuse', reason: 'not-attached' })
     expect(takeSource(msg(OWNER, '[site] x', MIN, { reactions: mine('⚠️') }), { from: 'idea', config: notAttached })).toEqual({ kind: 'skip' })
@@ -288,7 +288,7 @@ describe('payload', () => {
   }
 
   test('a task from the owner: repository, thread, marker line, reactions and the end marker', () => {
-    const p = buildPayload({ ...base, task: { text: 'add a footer', authorName: 'Alara', authorId: OWNER, from: 'idea' } })
+    const p = buildPayload({ ...base, task: { text: 'add a footer', authorName: 'Owen', authorId: OWNER, from: 'idea' } })
     expect(p).toContain('Repository: owner/site')
     expect(p).toContain('Report in Discord channel or thread 600')
     expect(p).toContain('Discord ids you may use: 600, 700.')

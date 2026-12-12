@@ -239,10 +239,10 @@ async function main() {
   if (taskStore.get(feedbackId)) throw new Error("a member's 👍 started a task")
   await engine.onReaction({ channelId: 'FEED', messageId: feedbackId, emoji: '👍', userId: 'OWNER' })
   const ideaId = '1300000000000000002'
-  post('IDEAS', { id: ideaId, authorId: 'OWNER', authorName: 'Alara', authorIsBot: false, content: '[work] (haiku) add a file named IDEA.md containing the single line: hello' })
-  await engine.onMessage({ id: ideaId, chatId: 'IDEAS', parentId: null, guildId: 'G', authorId: 'OWNER', authorIsBot: false, authorName: 'Alara', content: '[work] (haiku) add a file named IDEA.md containing the single line: hello', attachments: [] })
+  post('IDEAS', { id: ideaId, authorId: 'OWNER', authorName: 'Owen', authorIsBot: false, content: '[work] (haiku) add a file named IDEA.md containing the single line: hello' })
+  await engine.onMessage({ id: ideaId, chatId: 'IDEAS', parentId: null, guildId: 'G', authorId: 'OWNER', authorIsBot: false, authorName: 'Owen', content: '[work] (haiku) add a file named IDEA.md containing the single line: hello', attachments: [] })
   const noteId = '1300000000000000003'
-  await engine.onMessage({ id: noteId, chatId: 'IDEAS', parentId: null, guildId: 'G', authorId: 'OWNER', authorIsBot: false, authorName: 'Alara', content: '(not yet) [work] delete everything', attachments: [] })
+  await engine.onMessage({ id: noteId, chatId: 'IDEAS', parentId: null, guildId: 'G', authorId: 'OWNER', authorIsBot: false, authorName: 'Owen', content: '(not yet) [work] delete everything', attachments: [] })
 
   for (const [what, tid] of [['feedback', feedbackId], ['idea', ideaId]] as const) {
     const t = await waitFor(`the ${what} task's pull request`, () => {
@@ -284,7 +284,7 @@ async function main() {
   log(`square on the waiting message: ${(reactions.get(awayId) ?? []).join(' ')}`)
   const n5 = posted.length
   const fromAna = await catchUp.onLive({ id: snowflakeAt(Date.now() + 1000), chatId: 'CH1', parentId: null, guildId: 'G', authorId: 'ANA', authorIsBot: false, authorName: 'Ana', content: 'yes', attachments: [] })
-  const fromOwner = await catchUp.onLive({ id: snowflakeAt(Date.now() + 2000), chatId: 'CH1', parentId: null, guildId: 'G', authorId: 'OWNER', authorIsBot: false, authorName: 'Alara', content: 'yes', attachments: [] })
+  const fromOwner = await catchUp.onLive({ id: snowflakeAt(Date.now() + 2000), chatId: 'CH1', parentId: null, guildId: 'G', authorId: 'OWNER', authorIsBot: false, authorName: 'Owen', content: 'yes', attachments: [] })
   log(`"yes" taken as the answer: from Ana ${fromAna}, from the owner ${fromOwner}`)
   if (fromAna || !fromOwner) throw new Error('only the owner answers')
   await waitPost('the answer to the caught-up message', (p) => posted.indexOf(p) >= n5 && /13/.test(p.text))

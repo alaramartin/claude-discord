@@ -40,7 +40,7 @@ const msg = (m: Partial<ChatMessage>): ChatMessage => ({
   guildId: GUILD,
   authorId: OWNER,
   authorIsBot: false,
-  authorName: 'Alara',
+  authorName: 'Owen',
   content: '/close',
   attachments: [],
   ...m,

@@ -179,7 +179,7 @@ export async function createActions(d: TickDeps, perTick = FIRES_PER_TICK) {
   async function takeover(chat: { id: string; parentId: string | null }, m: CoreMessage, msgs: CoreMessage[], project: CheckerProject): Promise<void> {
     if (!project.repo) return refuse(chat.id, m, `${project.name} has no known GitHub repository, so it cannot move to the cloud.`)
     if (!isCloudRepo(project.repo, c.cloudRepos)) {
-      return refuse(chat.id, m, `${project.repo} is not attached to the cloud task. Add it to the discord-tasks routine on claude.ai, then run claude-discord cloud repo add ${project.repo}.`)
+      return refuse(chat.id, m, `${project.repo} is not attached to the cloud task. Add it to the cloud routine on claude.ai, then run claude-discord cloud repo add ${project.repo}.`)
     }
     if (!canFire()) return
     await api.react(chat.id, m.id, CLOUD)
@@ -280,7 +280,7 @@ export async function tick(d: TickDeps): Promise<void> {
         const repo = (onMsg && markerRepo(onMsg.content)) ?? project?.repo ?? repoFromHistory(msgs, c)
         if (!repo || !isCloudRepo(repo, c.cloudRepos)) {
           const last = decision.messages[decision.messages.length - 1]
-          if (!last.reactions.some((r) => r.me)) await refuse(chat.id, last, repo ? `${repo} is not attached to the cloud task. Add it to the discord-tasks routine on claude.ai, then run claude-discord cloud repo add ${repo}.` : 'I do not know which repository this chat works on, so no cloud run was started.')
+          if (!last.reactions.some((r) => r.me)) await refuse(chat.id, last, repo ? `${repo} is not attached to the cloud task. Add it to the cloud routine on claude.ai, then run claude-discord cloud repo add ${repo}.` : 'I do not know which repository this chat works on, so no cloud run was started.')
           continue
         }
         if (project && !members.length) members = await membersOf(project)

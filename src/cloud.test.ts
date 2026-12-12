@@ -85,7 +85,7 @@ function cloudSetup(o: { remotes?: Record<string, string | null> } = {}) {
     log: () => {},
     now: () => clock,
   })
-  const msg = (m: Partial<ChatMessage>): ChatMessage => ({ id: idAgo(0), chatId: CH, parentId: null, guildId: G, authorId: OWNER, authorIsBot: false, authorName: 'Alara', content: '/cloud', attachments: [], ...m })
+  const msg = (m: Partial<ChatMessage>): ChatMessage => ({ id: idAgo(0), chatId: CH, parentId: null, guildId: G, authorId: OWNER, authorIsBot: false, authorName: 'Owen', content: '/cloud', attachments: [], ...m })
   return { cloud, fake, chat, posted, reactions, told, msg }
 }
 
@@ -233,7 +233,7 @@ describe('the bridge learns from markers', () => {
         isCloudThread: async (id) => id === 'TCLOUD',
       },
     })
-    const base = { guildId: G, authorId: OWNER, authorIsBot: false, authorName: 'Alara', attachments: [] }
+    const base = { guildId: G, authorId: OWNER, authorIsBot: false, authorName: 'Owen', attachments: [] }
     await bridge.handleMessage({ ...base, id: '1', chatId: 'TCLOUD', parentId: CH, content: 'work on this' })
     reg.update('site', { cloud: { state: 'cloud', since: '', via: 'checker' } })
     await bridge.handleMessage({ ...base, id: '2', chatId: CH, parentId: null, content: 'and this' })
@@ -339,7 +339,7 @@ describe('CLI', () => {
     reg.writeConfig({ ...reg.readConfig()!, ideas: { channelId: '300000000000000020' }, aliases: { site: '/work/site' } })
     const c = cli()
     const id = idAgo(MIN)
-    c.fake.post('300000000000000020', { id, authorId: OWNER, authorName: 'Alara', authorIsBot: false, content: '[site] add a footer' })
+    c.fake.post('300000000000000020', { id, authorId: OWNER, authorName: 'Owen', authorIsBot: false, content: '[site] add a footer' })
     expect(await c.run('cloud', 'fire', '--message', id, '--dry-run')).toBe(0)
     const out = c.lines.join('\n')
     expect(out).toContain('Repository: me/site')

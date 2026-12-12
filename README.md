@@ -6,6 +6,23 @@ It runs on macOS with Bun and the Claude Code CLI.
 
 This is an unofficial tool. Anthropic and Discord did not make it and do not support it. It reaches sessions through parts of Claude Code that are undocumented and can change, so a Claude Code update may break it.
 
+## What you need
+
+You run your own copy: your own Discord bot, your own server and, for cloud runs, your own Cloudflare Worker. Everything personal (tokens, ids, repository names) is stored outside the repository. [docs/reference.md](docs/reference.md#your-values) lists each value and where it lives.
+
+| Dependency | What it is for | Needed for |
+| --- | --- | --- |
+| macOS | The bridge runs as a LaunchAgent and reads Claude Code's files on your Mac. | Everything |
+| [Bun](https://bun.sh) | Runs the bridge and the `claude-discord` command. | Everything |
+| Claude Code with a Claude subscription | The sessions that Discord talks to. The `claude` command must work in your terminal. | Everything |
+| A Discord server and a Discord bot | Where the channels live. You create the bot yourself and keep its token in a file on your Mac. | Everything |
+| GitHub and the [`gh` CLI](https://cli.github.com), signed in | Pull requests for tasks from `#ideas` and `#feedback`, and checking whether they merged. | Tasks |
+| A claude.ai cloud environment and routine | The cloud sessions that run tasks while the Mac is closed. | Cloud runs |
+| The Claude GitHub App on each repository | Lets cloud sessions clone the repository and open pull requests. | Cloud runs |
+| A Cloudflare account (the free plan is enough) | Hosts the checker that starts cloud runs. | Cloud runs |
+
+Setup order: [Discord setup](docs/discord-setup.md) first, then [cloud runs](docs/cloud.md) if you want them.
+
 ## What you can do
 
 - Talk to a Claude Code session from Discord, from your phone or anywhere else.
@@ -22,7 +39,7 @@ This is an unofficial tool. Anthropic and Discord did not make it and do not sup
 Follow [docs/discord-setup.md](docs/discord-setup.md) to create the bot and the server. It ends with these commands:
 
 ```sh
-git clone <this repo> ~/Projects/claude-discord
+git clone <url of this repository> ~/Projects/claude-discord
 cd ~/Projects/claude-discord && bun install
 mkdir -p ~/.local/bin && ln -s "$PWD/bin/claude-discord" ~/.local/bin/claude-discord
 claude-discord setup --guild <server id> --owner <your user id>
@@ -85,11 +102,11 @@ A turn that runs longer than 30 seconds also gets a progress message, such as "�
 A private channel for you and the bot, made with `claude-discord ideas create`. Write one thing to do per message, laptop open or not:
 
 ```
-[mantras] add "breathe" to the txt file
+[notes] add "breathe" to the txt file
 [site] (opus) redo the header
 ```
 
-The `[tag]` names the project folder and does not need to match exactly. `(opus)`, `(sonnet)` or `(haiku)` picks the model; Sonnet is the default. Add `(note)` or `(not yet)` to keep a message as a note that nothing acts on, and react 👍 to it later if you change your mind.
+The `[tag]` names the project folder and does not need to match exactly. `(opus)`, `(sonnet)` or `(haiku)` picks the model; Sonnet is the default (the `taskModel` setting changes it). Add `(note)` or `(not yet)` to keep a message as a note that nothing acts on, and react 👍 to it later if you change your mind.
 
 Each idea becomes a task: a thread, its own Claude session on a new branch, and a pull request you review later. If anything is unclear (which project, what you meant, whether the project has a GitHub repository), the bot asks you in Discord with a mention, so you get a notification. Reply to its message to answer. Tasks run one at a time, oldest first.
 
@@ -121,6 +138,24 @@ Only you can close or rename a thread, or move work to the cloud and back.
 
 Members you invite can talk to Claude in that channel and its threads, ask for branches and use `/status`.
 
+## Making it yours
+
+These are the settings that exist. The first group is in `~/.claude/channels/claude-discord/config.json`; see [Settings](docs/reference.md#settings) for the full list.
+
+| What | Where |
+| --- | --- |
+| The model and effort tasks use (`taskModel`, `taskEffort`), and how many run at once (`taskConcurrency`) | `config.json`. A single idea can name its model, for example `(opus)`. |
+| How long a missed message waits before the bot asks (`catchUpAskAfterMinutes`) | `config.json` |
+| Progress messages during long turns (`progressUpdates`) | `config.json` |
+| Folders searched for projects (`projectRoots`) and project tags | `config.json`, `claude-discord project add` |
+| Where an idea's thread goes (`ideaThreads`) | `config.json` |
+| Channel names | `claude-discord ideas create --name <name>`, `feedback create --name <name>`, `link --channel-name <name>` |
+| The bot's name and avatar | The Discord developer portal |
+| The model cloud runs use, the routine's name and its repositories | The routine on claude.ai |
+| The checker's Worker name | `bun run init <kv namespace id> --name <worker name>` in `checker/` |
+
+Cloud timings (the 10-minute wait before the bot offers a cloud run, the two minutes before the checker takes a `/cloud`) are constants in `src/cloud-core.ts`. Change them there and deploy the checker again.
+
 ## Limits
 
 - Without the cloud set up, your Mac has to be on, awake and online for anything to happen.
@@ -131,4 +166,4 @@ Members you invite can talk to Claude in that channel and its threads, ask for b
 - Only Claude's final replies are posted. Tool calls, their output and Claude's thinking stay on your Mac.
 - Pull requests from tasks are not merged by the bot, but nothing technical stops a session from pushing to your default branch. Turn on branch protection on GitHub.
 
-The full command list, settings and detailed rules are in [docs/reference.md](docs/reference.md).
+The full command list, settings, the list of per-person values and detailed rules are in [docs/reference.md](docs/reference.md).

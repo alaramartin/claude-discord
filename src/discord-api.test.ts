@@ -183,9 +183,9 @@ describe('requests', () => {
   })
 
   test('getUserName prefers the global name', async () => {
-    const f = fake([json({ id: '1', username: 'al', global_name: 'Alara' }), json({ id: '2', username: 'bo', global_name: null })])
+    const f = fake([json({ id: '1', username: 'al', global_name: 'Owen' }), json({ id: '2', username: 'bo', global_name: null })])
     const api = createDiscordApi('t', f.impl)
-    expect(await api.getUserName('1')).toBe('Alara')
+    expect(await api.getUserName('1')).toBe('Owen')
     expect(await api.getUserName('2')).toBe('bo')
     expect(f.calls[0].url).toBe(`${BASE}/users/1`)
   })
@@ -207,10 +207,10 @@ describe('findMember', () => {
   const m = (username: string, id: string, extra: object = {}) => ({ user: { id, username, global_name: null }, ...extra })
 
   test('exact match, strips @, case-insensitive, prefers nick for displayName', async () => {
-    const f = fake([json([m('alarabot', '1'), m('alara', '2', { nick: 'Al' })])])
-    const r = await createDiscordApi('t', f.impl).findMember('G', '@Alara')
-    expect(r).toEqual({ id: '2', username: 'alara', displayName: 'Al' })
-    expect(f.calls[0].url).toBe(`${BASE}/guilds/G/members/search?query=alara&limit=100`)
+    const f = fake([json([m('owenbot', '1'), m('owen', '2', { nick: 'Al' })])])
+    const r = await createDiscordApi('t', f.impl).findMember('G', '@Owen')
+    expect(r).toEqual({ id: '2', username: 'owen', displayName: 'Al' })
+    expect(f.calls[0].url).toBe(`${BASE}/guilds/G/members/search?query=owen&limit=100`)
   })
 
   test('displayName falls back to global_name then username', async () => {
@@ -224,8 +224,8 @@ describe('findMember', () => {
   })
 
   test('no exact match returns null', async () => {
-    const f = fake([json([m('alarabot', '1')])])
-    expect(await createDiscordApi('t', f.impl).findMember('G', 'alara')).toBeNull()
+    const f = fake([json([m('owenbot', '1')])])
+    expect(await createDiscordApi('t', f.impl).findMember('G', 'owen')).toBeNull()
   })
 
   test('empty handle returns null without a request', async () => {

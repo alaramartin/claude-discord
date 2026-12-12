@@ -29,7 +29,7 @@ const msg = (m: Partial<ChatMessage> = {}): ChatMessage => ({
   guildId: GUILD,
   authorId: OWNER,
   authorIsBot: false,
-  authorName: 'Alara',
+  authorName: 'Owen',
   content: 'hello',
   attachments: [],
   ...m,
@@ -127,7 +127,7 @@ describe('status reactions and one message at a time', () => {
     }
     await t.settle()
     expect(ms.map((m) => t.reactions.get(m.id))).toEqual([[G_], [G_], [G_]])
-    expect(t.posted.map((p) => p.text)).toEqual(['**Alara (on their computer):** long local job', 'local job done', 'reply 0', 'reply 1', 'reply 2'])
+    expect(t.posted.map((p) => p.text)).toEqual(['**Owen (on their computer):** long local job', 'local job done', 'reply 0', 'reply 1', 'reply 2'])
   })
 
   test('between turns while background work keeps the session busy: delivered once things are still', async () => {
@@ -145,7 +145,7 @@ describe('status reactions and one message at a time', () => {
     expect(t.reactions.get(m.id)).toEqual([Y])
     t.advance(6000)
     await t.tick()
-    expect(t.injected.map((i) => i.text)).toEqual(['[Discord #proj · Alara (owner)] next thing'])
+    expect(t.injected.map((i) => i.text)).toEqual(['[Discord #proj · Owen (owner)] next thing'])
     expect(t.reactions.get(m.id)).toEqual([B])
   })
 
@@ -161,7 +161,7 @@ describe('status reactions and one message at a time', () => {
     await t.tick()
     expect(t.injected.length).toBe(2)
     expect(t.injected[1].text).toBe(t.injected[0].text + RESENT_NOTE)
-    expect(t.injected[1].text).toStartWith('[Discord #proj · Alara (owner)] are the tests green?')
+    expect(t.injected[1].text).toStartWith('[Discord #proj · Owen (owner)] are the tests green?')
     expect(t.reactions.get(m.id)).toEqual([B])
     home.append(SID, [entry.reply('yes'), entry.turnEnd()])
     await t.settle()
@@ -264,14 +264,14 @@ describe('status reactions and one message at a time', () => {
   })
 
   test('a restarted bridge: green only for turns that ended, running ones follow, undelivered ones go again', async () => {
-    const ended = entry.peer('[Discord #proj · Alara (owner)] a', 'id-ended')
-    const running = entry.peer('[Discord #proj · Alara (owner)] b', 'id-running')
+    const ended = entry.peer('[Discord #proj · Owen (owner)] a', 'id-ended')
+    const running = entry.peer('[Discord #proj · Owen (owner)] b', 'id-running')
     home.append(SID, [ended, entry.reply('ra'), entry.turnEnd(), running])
     reg.setInflight('proj', [
       { chatId: 'C1', messageId: 'old1', emoji: B, stage: 'working', msgId: 'id-ended', text: 'a' },
       { chatId: 'C1', messageId: 'old2', emoji: B, stage: 'working', msgId: 'id-running', text: 'b' },
-      { chatId: 'C1', messageId: 'old3', emoji: Y, stage: 'sent', msgId: 'id-folded', text: '[Discord #proj · Alara (owner)] c' },
-      { chatId: 'C1', messageId: 'old4', emoji: Y, stage: 'held', text: '[Discord #proj · Alara (owner)] d' },
+      { chatId: 'C1', messageId: 'old3', emoji: Y, stage: 'sent', msgId: 'id-folded', text: '[Discord #proj · Owen (owner)] c' },
+      { chatId: 'C1', messageId: 'old4', emoji: Y, stage: 'held', text: '[Discord #proj · Owen (owner)] d' },
       { chatId: 'C1', messageId: 'old5', emoji: Y, stage: 'held' },
     ])
     const t = setup({ live: true, status: 'busy' })
@@ -284,10 +284,10 @@ describe('status reactions and one message at a time', () => {
     t.setStatus('idle')
     await t.tick()
     expect(t.reactions.get('old2')).toEqual([G_])
-    expect(t.injected.map((i) => i.text)).toEqual(['[Discord #proj · Alara (owner)] c'])
+    expect(t.injected.map((i) => i.text)).toEqual(['[Discord #proj · Owen (owner)] c'])
     home.append(SID, [entry.reply('rc'), entry.turnEnd()])
     await t.tick()
-    expect(t.injected.map((i) => i.text)).toEqual(['[Discord #proj · Alara (owner)] c', '[Discord #proj · Alara (owner)] d'])
+    expect(t.injected.map((i) => i.text)).toEqual(['[Discord #proj · Owen (owner)] c', '[Discord #proj · Owen (owner)] d'])
     expect(t.reactions.get('old3')).toEqual([G_])
   })
 })

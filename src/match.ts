@@ -9,7 +9,7 @@ const dirName = (p: string) => {
 
 export type Candidate = { path: string; /** Where it came from: a linked record's name, or "folder". */ via: string }
 
-/** Lowercase words of a name: "Laptop_Tools" and "laptop-tools" both give ["laptop", "tools"]. */
+/** Lowercase words of a name: "Desk_Tools" and "desk-tools" both give ["desk", "tools"]. */
 export function tokens(s: string): string[] {
   return s
     .toLowerCase()
@@ -27,7 +27,7 @@ export function tagFits(tag: string, path: string): boolean {
   let i = 0
   for (const w of have) if (w === want[i]) i++
   if (i === want.length) return true
-  // Also accept the tag's words run together, e.g. "laptoptools" for "laptop-tools".
+  // Also accept the tag's words run together, e.g. "desktools" for "desk-tools".
   const joined = have.join('')
   return joined.includes(want.join('')) && want.join('').length >= 4
 }

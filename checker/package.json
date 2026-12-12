@@ -4,6 +4,9 @@
   "type": "module",
   "scripts": {
     "test": "bun test",
+    "init": "bun init.ts",
+    "deploy": "wrangler deploy -c wrangler.local.toml",
+    "tail": "wrangler tail -c wrangler.local.toml",
     "typecheck": "bunx tsc --noEmit -p ."
   },
   "devDependencies": {

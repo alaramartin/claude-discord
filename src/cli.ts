@@ -86,7 +86,7 @@ const USAGE = `usage: claude-discord <command>
   ask "<question>"                          (inside a task session) ask the owner in the task's thread
   task pr <url> | task list | task retry <message id>
   cloud status                              routine files, cloud repositories, checker configuration
-  cloud repo add|remove|list [<owner/name>] repositories attached to the discord-tasks routine
+  cloud repo add|remove|list [<owner/name>] repositories attached to the cloud routine
   cloud checker-config [--out path]         write the cloud checker's configuration
   cloud fire --message <id> [--channel <id>] [--dry-run]
                                             run an #ideas or #feedback message in the cloud by hand
@@ -782,7 +782,7 @@ async function cloud(p: Parsed, sub: string | undefined, rest: string[], deps: C
       if (action === 'add') {
         if (has >= 0) return void deps.out(`${repo} is already on the list.`)
         reg.writeConfig({ ...config, cloud: { repos: [...repos, repo!] } })
-        return void deps.out(`Added ${repo}. It must also be attached to the discord-tasks routine on claude.ai. Run claude-discord cloud checker-config and upload the result so the checker knows.`)
+        return void deps.out(`Added ${repo}. It must also be attached to the cloud routine on claude.ai. Run claude-discord cloud checker-config and upload the result so the checker knows.`)
       }
       if (action === 'remove') {
         if (has < 0) fail(`${repo} is not on the list`)
@@ -798,7 +798,7 @@ async function cloud(p: Parsed, sub: string | undefined, rest: string[], deps: C
       const cc = await checkerConfig({ registry: reg, github, botId: bot.id })
       const path = flag(p, 'out') ?? defaultCheckerConfigPath(deps)
       writeFileSync(path, JSON.stringify(cc, null, 2) + '\n', { mode: 0o600 })
-      deps.out(`Wrote ${path}: ${cc.projects.length} project(s), ${cc.cloudRepos.length} cloud repositor${cc.cloudRepos.length === 1 ? 'y' : 'ies'}. Upload it with: cd ${resolve(path, '..')} && bunx wrangler secret put CHECKER_CONFIG < ${basename(path)}`)
+      deps.out(`Wrote ${path}: ${cc.projects.length} project(s), ${cc.cloudRepos.length} cloud repositor${cc.cloudRepos.length === 1 ? 'y' : 'ies'}. Upload it with: cd ${resolve(path, '..')} && bunx wrangler secret put CHECKER_CONFIG -c wrangler.local.toml < ${basename(path)}`)
       return
     }
     case 'fire': {

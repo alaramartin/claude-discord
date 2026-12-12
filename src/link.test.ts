@@ -55,13 +55,13 @@ describe('link', () => {
     const sent = t.calls.filter((c) => c.fn === 'sendMessage').map((c) => c.args[1] as string)
     expect(sent[0]).toContain('conversation so far')
     expect(sent.slice(1, -1)).toEqual([
-      '**Alara · 9 Dec 2026 at 10:00**\nCan you draft the launch post?',
+      '**Owen · 9 Dec 2026 at 10:00**\nCan you draft the launch post?',
       '**Claude · 9 Dec 2026 at 10:00**\nHere is a first draft.',
-      '**Alara · 9 Dec 2026 at 10:01**\nShorter please, and check the README.',
+      '**Owen · 9 Dec 2026 at 10:01**\nShorter please, and check the README.',
       '**Claude · 9 Dec 2026 at 10:01**\nShorter draft:\n\nWe launch Friday.',
       '**Claude · 9 Dec 2026 at 10:02**\nConnected to #site.',
-      '**Alara · 9 Dec 2026 at 10:03**\nTyped while working.',
-      '**Alara · 9 Dec 2026 at 10:03**\nOption: A\nExtras: X, Y',
+      '**Owen · 9 Dec 2026 at 10:03**\nTyped while working.',
+      '**Owen · 9 Dec 2026 at 10:03**\nOption: A\nExtras: X, Y',
       '**Claude · 9 Dec 2026 at 10:03**\nGot both answers.',
     ])
     expect(sent.at(-1)).toContain('/status')
@@ -101,7 +101,7 @@ describe('link', () => {
 
   test('history messages stay under 2000 characters with the header', () => {
     const long = 'word '.repeat(900)
-    const msgs = historyMessages([{ uuid: 'x', kind: 'reply', text: long, ts: '2026-12-09T10:00:00Z' }], 'Alara', 'UTC')
+    const msgs = historyMessages([{ uuid: 'x', kind: 'reply', text: long, ts: '2026-12-09T10:00:00Z' }], 'Owen', 'UTC')
     expect(msgs.length).toBe(3)
     expect(msgs[0]).toStartWith('**Claude · 9 Dec 2026 at 10:00**\n')
     expect(msgs.every((m) => m.length <= 2000)).toBe(true)

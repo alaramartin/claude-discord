@@ -82,7 +82,7 @@ export type Config = {
   sweepDays?: number
   /** Messages missed while the bridge was not connected and older than this are asked about first. Default 5. */
   catchUpAskAfterMinutes?: number
-  /** Cloud runs: the repositories attached to the discord-tasks routine, owner/name. */
+  /** Cloud runs: the repositories attached to the cloud routine, owner/name. */
   cloud?: { repos: string[] }
 }
 

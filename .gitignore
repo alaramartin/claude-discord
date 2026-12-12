@@ -5,3 +5,4 @@ node_modules/
 .claude/worktrees/
 checker/config.json
 checker/.wrangler/
+checker/wrangler.local.toml

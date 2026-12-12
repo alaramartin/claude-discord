@@ -84,7 +84,7 @@ export function fakeChat(names: Record<string, string> = {}, opts: { failReactio
       return names[chatId] ?? chatId
     },
     async userName() {
-      return 'Alara'
+      return 'Owen'
     },
     async closeThread(threadId) {
       closedThreads.push(threadId)
@@ -259,7 +259,7 @@ export function fakeApi(members: Member[] = [], failThreadMembers = false, renam
       return channelId === 'TH1' ? 'fix' : 'site'
     },
     async getUserName() {
-      return 'Alara'
+      return 'Owen'
     },
     async renameThread(threadId, name, opts) {
       rec('renameThread', [threadId, name, opts])

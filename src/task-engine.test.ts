@@ -84,7 +84,7 @@ function setup(opts: { cloudPrs?: Record<string, { url: string; state: PrState['
       log: () => {},
       now: () => clock,
       candidates: () => [
-        { path: '/p/laptop-tools/mantras', via: 'folder' },
+        { path: '/p/desk-tools/widgets', via: 'folder' },
         { path: '/p/site', via: 'folder' },
         { path: '/p/old/site', via: 'folder' },
         { path: '/work/cd', via: 'claude-discord' },
@@ -94,12 +94,12 @@ function setup(opts: { cloudPrs?: Record<string, { url: string; state: PrState['
     })
   const engine = make()
   const msg = (m: Partial<ChatMessage>): ChatMessage => ({
-    id: id(), chatId: IDEAS, parentId: null, guildId: G, authorId: OWNER, authorIsBot: false, authorName: 'Alara', content: '', attachments: [], ...m,
+    id: id(), chatId: IDEAS, parentId: null, guildId: G, authorId: OWNER, authorIsBot: false, authorName: 'Owen', content: '', attachments: [], ...m,
   })
   /** An owner message in #ideas, as it arrives live. */
   const idea = async (content: string, chatId = IDEAS) => {
     const m = msg({ content, chatId })
-    post(chatId, { id: m.id, authorId: OWNER, authorName: 'Alara', authorIsBot: false, content })
+    post(chatId, { id: m.id, authorId: OWNER, authorName: 'Owen', authorIsBot: false, content })
     expect(await engine.onMessage(m)).toBe(true)
     return m.id
   }
@@ -173,10 +173,10 @@ describe('#feedback', () => {
 describe('#ideas', () => {
   test('every owner message is a task; model override; one at a time, oldest first', async () => {
     const t = setup({ config: { ideaThreads: 'idea-message' } })
-    const a = await t.idea('[mantras] (opus) add "breathe" to the txt file')
-    const b = await t.idea('[laptoptools-mantras] add "rest"')
+    const a = await t.idea('[widgets] (opus) add "breathe" to the txt file')
+    const b = await t.idea('[desktools-widgets] add "rest"')
     await t.engine.tick()
-    expect(store.get(a)).toMatchObject({ state: 'working', project: '/p/laptop-tools/mantras', model: 'opus', text: 'add "breathe" to the txt file' })
+    expect(store.get(a)).toMatchObject({ state: 'working', project: '/p/desk-tools/widgets', model: 'opus', text: 'add "breathe" to the txt file' })
     expect(store.get(b)!.state).toBe('queued')
     expect(shown(t, b)).toEqual(['🟨'])
     expect(t.apiCalls.find((c) => c.fn === 'createThread')!.args).toEqual([IDEAS, 'add "breathe" to the txt file', a])
@@ -218,7 +218,7 @@ describe('#ideas', () => {
     const t = setup({ config: { ideaThreads: 'idea-message' } })
     const live = await t.idea('[site] (not yet) rewrite everything')
     const later = id()
-    t.post(IDEAS, { id: later, authorId: OWNER, authorName: 'Alara', authorIsBot: false, content: '(note) [mantras] someday' })
+    t.post(IDEAS, { id: later, authorId: OWNER, authorName: 'Owen', authorIsBot: false, content: '(note) [widgets] someday' })
     await t.engine.tick()
     expect(store.get(live)!.state).toBe('noted')
     expect(store.get(later)!.state).toBe('noted')
@@ -236,7 +236,7 @@ describe('#ideas', () => {
     expect(store.get(later)!.state).toBe('noted')
     await again.onReaction({ channelId: IDEAS, messageId: later, emoji: '👍', userId: OWNER })
     await again.tick()
-    expect(store.get(later)).toMatchObject({ state: 'working', project: '/p/laptop-tools/mantras' })
+    expect(store.get(later)).toMatchObject({ state: 'working', project: '/p/desk-tools/widgets' })
     // The other note's 👍 found by a sweep after downtime.
     store.update(later, (x) => (x.state = 'pr'))
     t.react(IDEAS, live, '👍', [OWNER])
@@ -247,11 +247,11 @@ describe('#ideas', () => {
 
   test('project-channel setting: a private channel per project, thread there, link back in #ideas', async () => {
     const t = setup()
-    const a = await t.idea('[mantras] add "calm"')
+    const a = await t.idea('[widgets] add "calm"')
     await t.engine.tick()
     const created = t.apiCalls.find((c) => c.fn === 'createPrivateChannel')!.args[0] as any
-    expect(created).toMatchObject({ name: 'mantras', memberIds: [OWNER] })
-    const channel = reg.readConfig()!.projectChannels!['/p/laptop-tools/mantras']
+    expect(created).toMatchObject({ name: 'widgets', memberIds: [OWNER] })
+    const channel = reg.readConfig()!.projectChannels!['/p/desk-tools/widgets']
     expect(channel).toBeTruthy()
     expect(t.apiCalls.find((c) => c.fn === 'createThread')!.args).toEqual([channel, 'add "calm"', undefined])
     const link = t.apiCalls.find((c) => c.fn === 'sendMessage' && String(c.args[1]).startsWith('Working on it in'))!
@@ -262,13 +262,13 @@ describe('#ideas', () => {
     store.update(a, (x) => (x.state = 'pr'))
     const b = await t.idea('add "still"', channel)
     await t.engine.tick()
-    expect(store.get(b)).toMatchObject({ project: '/p/laptop-tools/mantras', state: 'working' })
+    expect(store.get(b)).toMatchObject({ project: '/p/desk-tools/widgets', state: 'working' })
     expect(t.apiCalls.filter((c) => c.fn === 'createThread').at(-1)!.args).toEqual([channel, 'add "still"', b])
     expect(t.apiCalls.filter((c) => c.fn === 'createPrivateChannel').length).toBe(1)
     // Others there are ignored.
     expect(await t.engine.onMessage(t.msg({ chatId: channel, authorId: 'ANA', content: 'hi' }))).toBe(true)
     // A linked session on that channel takes it over: messages go to routing.
-    reg.put(record('mantras', { cwd: '/p/laptop-tools/mantras', channelId: channel }))
+    reg.put(record('widgets', { cwd: '/p/desk-tools/widgets', channelId: channel }))
     expect(await t.engine.onMessage(t.msg({ chatId: channel, content: 'hello session' }))).toBe(false)
   })
 
@@ -289,7 +289,7 @@ describe('#ideas', () => {
 describe('running a task', () => {
   async function working(opts: Parameters<typeof setup>[0] = {}) {
     const t = setup({ config: { ideaThreads: 'idea-message' }, ...opts })
-    const a = await t.idea('[mantras] add a line')
+    const a = await t.idea('[widgets] add a line')
     await t.engine.tick()
     return { t, a, task: () => store.get(a)! }
   }
@@ -312,7 +312,7 @@ describe('running a task', () => {
   })
 
   test('pull request recorded, then merged: ✅, session removed, thread unlinked', async () => {
-    const url = 'https://github.com/me/mantras/pull/7'
+    const url = 'https://github.com/me/widgets/pull/7'
     const { t, a, task } = await working({ pr: {} })
     const env = { CLAUDE_CODE_SESSION_ID: task().sessionId! }
     expect((await t.cli(env, 'task', 'pr', 'https://github.com/other/repo/pull/1')).code).toBe(1)
@@ -325,7 +325,7 @@ describe('running a task', () => {
   })
 
   test('merge and close detection with a fake gh', async () => {
-    const url = 'https://github.com/me/mantras/pull/7'
+    const url = 'https://github.com/me/widgets/pull/7'
     const prs: Record<string, PrState['state']> = { [url]: 'OPEN' }
     const { t, a, task } = await working({ pr: prs })
     store.update(a, (x) => ((x.state = 'pr'), (x.prUrl = url)))
@@ -342,8 +342,8 @@ describe('running a task', () => {
     expect(reg.get(rec)).toBeNull()
 
     const c = id()
-    store.put({ ...task(), id: c, source: { ...task().source, messageId: c }, state: 'pr', prUrl: 'https://github.com/me/mantras/pull/8', shown: [] })
-    prs['https://github.com/me/mantras/pull/8'] = 'CLOSED'
+    store.put({ ...task(), id: c, source: { ...task().source, messageId: c }, state: 'pr', prUrl: 'https://github.com/me/widgets/pull/8', shown: [] })
+    prs['https://github.com/me/widgets/pull/8'] = 'CLOSED'
     t.engine.sweepSoon()
     await t.engine.tick()
     expect(store.get(c)!.state).toBe('closed')
@@ -370,7 +370,7 @@ describe('running a task', () => {
         if (refuse) throw new Error('claude --bg failed: Workspace not trusted. Run `claude` in /p/site once and accept the trust prompt, then retry.')
       },
     })
-    const a = await t.idea('[mantras] x')
+    const a = await t.idea('[widgets] x')
     await t.engine.tick()
     expect(store.get(a)).toMatchObject({ state: 'question', question: { kind: 'trust' } })
     const q = t.apiCalls.find((c) => c.fn === 'sendMessage' && String(c.args[1]).includes('accept the trust prompt'))!
@@ -385,7 +385,7 @@ describe('running a task', () => {
 
   test('other launch failures retry with backoff, then fail; never a loop', async () => {
     const t = setup({ config: { ideaThreads: 'idea-message' }, start: () => { throw new Error('claude --bg failed: daemon not running') } })
-    const a = await t.idea('[mantras] x')
+    const a = await t.idea('[widgets] x')
     await t.engine.tick()
     expect(store.get(a)).toMatchObject({ state: 'queued', attempts: 1 })
     await t.engine.tick()
@@ -402,8 +402,8 @@ describe('running a task', () => {
   })
 
   test('no GitHub repository: ask in #ideas; "direct" works in place and ends done', async () => {
-    const t = setup({ config: { ideaThreads: 'idea-message' }, remotes: { '/p/laptop-tools/mantras': false } })
-    const a = await t.idea('[mantras] add a line')
+    const t = setup({ config: { ideaThreads: 'idea-message' }, remotes: { '/p/desk-tools/widgets': false } })
+    const a = await t.idea('[widgets] add a line')
     await t.engine.tick()
     expect(store.get(a)).toMatchObject({ state: 'question', question: { kind: 'repo' } })
     const q = t.apiCalls.find((c) => c.fn === 'sendMessage' && String(c.args[1]).includes('has no GitHub repository'))!
@@ -413,7 +413,7 @@ describe('running a task', () => {
     expect(store.get(a)).toMatchObject({ state: 'working', mode: 'direct' })
     const start = t.runs.find((r) => r.fn === 'start')!.opts as any
     expect(start.worktree).toBeUndefined()
-    expect(start.prompt).toContain('Make the change directly in /p/laptop-tools/mantras')
+    expect(start.prompt).toContain('Make the change directly in /p/desk-tools/widgets')
     t.engine.onTurnEnd(store.get(a)!.record!)
     await t.engine.tick()
     expect(store.get(a)!.state).toBe('done')
@@ -446,7 +446,7 @@ describe('running a task', () => {
 describe('cloud runs', () => {
   test("the owner's ☁️ on an idea that has not started hands it to the cloud", async () => {
     const t = setup({ config: { taskConcurrency: 0 } })
-    const a = await t.idea('[mantras] add a footer')
+    const a = await t.idea('[widgets] add a footer')
     await t.engine.onReaction({ channelId: IDEAS, messageId: a, emoji: '☁️', userId: OWNER })
     expect(store.get(a)!.state).toBe('cloud')
     reg.writeConfig({ ...reg.readConfig()!, taskConcurrency: 1 })
@@ -457,14 +457,14 @@ describe('cloud runs', () => {
 
   test("someone else's ☁️ does nothing", async () => {
     const t = setup({ config: { taskConcurrency: 0 } })
-    const a = await t.idea('[mantras] add a footer')
+    const a = await t.idea('[widgets] add a footer')
     await t.engine.onReaction({ channelId: IDEAS, messageId: a, emoji: '☁️', userId: 'ANA' })
     expect(store.get(a)!.state).toBe('queued')
   })
 
   test("the checker's ☁️ already on the message: the bridge does not start it", async () => {
     const t = setup({ config: { taskConcurrency: 0 } })
-    const a = await t.idea('[mantras] add a footer')
+    const a = await t.idea('[widgets] add a footer')
     t.react(IDEAS, a, '☁️', ['BOT'])
     reg.writeConfig({ ...reg.readConfig()!, taskConcurrency: 1 })
     await t.engine.tick()
@@ -487,7 +487,7 @@ describe('cloud runs', () => {
           },
         }),
       })
-      const a = await t.idea('[mantras] add a footer')
+      const a = await t.idea('[widgets] add a footer')
       reg.writeConfig({ ...reg.readConfig()!, taskConcurrency: 1 })
       await t.engine.tick()
       expect(store.get(a)!.state).toBe(keeps ? 'cloud' : 'working')
@@ -500,7 +500,7 @@ describe('cloud runs', () => {
   test('sweeps leave messages with a ☁️ alone', async () => {
     const t = setup()
     const [a, b] = [id(), id()]
-    t.post(IDEAS, { id: a, authorId: OWNER, authorName: 'Alara', authorIsBot: false, content: '[mantras] one' })
+    t.post(IDEAS, { id: a, authorId: OWNER, authorName: 'Owen', authorIsBot: false, content: '[widgets] one' })
     t.react(IDEAS, a, '☁️', [OWNER])
     t.post(FEED, { id: b, authorId: 'ANA', authorName: 'Ana', authorIsBot: false, content: 'two' })
     t.react(FEED, b, '👍', [OWNER])
@@ -515,7 +515,7 @@ describe('cloud runs', () => {
     const CH = '700000000000000001'
     const prs = { 'me/site': [{ url: 'https://github.com/me/site/pull/7', state: 'OPEN' as PrState['state'], body: `Adds a footer.\n\nclaude-discord-task: ${CH}/${a}\n` }] }
     const t = setup({ cloudPrs: prs, config: { cloud: { repos: ['me/site'] }, ideas: { channelId: CH } } })
-    t.post(CH, { id: a, authorId: OWNER, authorName: 'Alara', authorIsBot: false, content: '[mantras] add a footer' })
+    t.post(CH, { id: a, authorId: OWNER, authorName: 'Owen', authorIsBot: false, content: '[widgets] add a footer' })
     t.react(CH, a, '☁️', ['BOT'])
     await t.engine.tick()
     expect(store.get(a)).toMatchObject({ source: { kind: 'idea' }, state: 'pr', cloud: true, prUrl: 'https://github.com/me/site/pull/7' })
@@ -530,13 +530,13 @@ describe('cloud runs', () => {
   })
 
   test("a local task's pull request is not taken over by the cloud follower", async () => {
-    const t = setup({ config: { cloud: { repos: ['me/mantras'] } }, cloudPrs: {} })
-    const a = await t.idea('[mantras] add a footer')
+    const t = setup({ config: { cloud: { repos: ['me/widgets'] } }, cloudPrs: {} })
+    const a = await t.idea('[widgets] add a footer')
     await t.engine.tick()
-    store.update(a, (x) => ((x.state = 'pr'), (x.prUrl = 'https://github.com/me/mantras/pull/1')))
+    store.update(a, (x) => ((x.state = 'pr'), (x.prUrl = 'https://github.com/me/widgets/pull/1')))
     t.advance(11 * 60_000)
     await t.engine.tick()
-    expect(store.get(a)).toMatchObject({ state: 'pr', prUrl: 'https://github.com/me/mantras/pull/1' })
+    expect(store.get(a)).toMatchObject({ state: 'pr', prUrl: 'https://github.com/me/widgets/pull/1' })
     expect(store.get(a)!.cloud).toBeUndefined()
   })
 })

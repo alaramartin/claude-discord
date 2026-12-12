@@ -35,8 +35,8 @@ Messages reach Claude with a label in front, such as `[Discord #site · Ana (mem
 | `task list` / `task retry <message id>` | Shows tasks, or queues a failed, closed or skipped one again. |
 | `ask "<question>"` / `task pr <url>` | Run by a task's own session: ask you a question in the task's thread, or record its pull request (it must be on the project's GitHub repository). |
 | `cloud status` | Whether the routine's URL and token files are there, the cloud repositories, and whether the checker's configuration is up to date. Never prints the URL or the token. |
-| `cloud repo add\|remove\|list [<owner/name>]` | The repositories attached to the `discord-tasks` routine. |
-| `cloud checker-config [--out path]` | Writes the checker's configuration, `checker/config.json` by default. |
+| `cloud repo add\|remove\|list [<owner/name>]` | The repositories attached to the cloud routine. |
+| `cloud checker-config [--out path]` | Writes the checker's configuration, `checker/config.json` by default. Upload it as the `CHECKER_CONFIG` secret (see [cloud.md](cloud.md)). |
 | `cloud fire --message <id> [--channel <id>] [--dry-run]` | Runs an `#ideas` message (or a `#feedback` one with `--channel`) in the cloud, as the checker would. `--dry-run` prints the text the run would get and changes nothing. |
 | `cloud move --branch <b> --summary "<hand-off>"` | Run by a session: turns cloud mode on for its chat and starts a run from the pushed branch and the hand-off. |
 | `cloud local` | Run by a session: turns cloud mode off for its chat and prints what was said there meanwhile. |
@@ -88,7 +88,7 @@ Renaming changes only the thread's name on Discord. The git branch, the worktree
 
 ## Settings
 
-State lives in `~/.claude/channels/claude-discord/`, or `CLAUDE_DISCORD_HOME`: the bot token in `.env` (`DISCORD_BOT_TOKEN=…`), settings in `config.json`, one file per linked session in `sessions/`, reading positions in `cursors/`, tasks in `tasks/`, and catch-up state in `catchup.json`. The cloud routine's fire URL and token are in `cloud-routine.url` and `cloud-routine.token`. `CLAUDE_CONFIG_DIR` points at Claude Code's own folder if it is not `~/.claude`.
+State lives in `~/.claude/channels/claude-discord/`, or `CLAUDE_DISCORD_HOME`: the bot token in `.env` (`DISCORD_BOT_TOKEN=…`), settings in `config.json`, one file per linked session in `sessions/`, reading positions in `cursors/`, tasks in `tasks/`, and catch-up state in `catchup.json`. The cloud routine's fire URL and token are in `cloud-routine.url` and `cloud-routine.token`. The full list of values you set is in [Your values](#your-values). `CLAUDE_CONFIG_DIR` points at Claude Code's own folder if it is not `~/.claude`.
 
 `config.json` keys:
 
@@ -108,6 +108,31 @@ State lives in `~/.claude/channels/claude-discord/`, or `CLAUDE_DISCORD_HOME`: t
 | `taskEffort` | Claude Code's default | Effort for task sessions. |
 | `taskConcurrency` | `1` | Tasks running at once. |
 | `sweepMessages`, `sweepDays` | `200`, `30` | How far back a `#feedback` sweep reads. |
+
+## Your values
+
+Nothing personal is stored in this repository. Each value below lives on your machine or in your accounts, and one command or step sets it. `<home>` is `~/.claude/channels/claude-discord/`, or `CLAUDE_DISCORD_HOME` when that is set.
+
+| Value | Where it lives | How it is set |
+| --- | --- | --- |
+| Discord bot token | `<home>/.env`, as `DISCORD_BOT_TOKEN=...` | Written by hand in [discord-setup.md](discord-setup.md), step 7. |
+| Bot name, public/private, intents | The Discord developer portal | [discord-setup.md](discord-setup.md), step 2. |
+| Server id and owner id | `guildId` and `ownerId` in `<home>/config.json` | `claude-discord setup --guild <server id> --owner <your user id>` |
+| `#ideas` channel | `ideas` in `<home>/config.json` | `claude-discord ideas create [--name ideas]` |
+| `#feedback` channels and the project each belongs to | `feedback` in `<home>/config.json` | `claude-discord feedback create [--project <record>] [--name feedback]` |
+| Project tags for `[tag]` | `aliases` in `<home>/config.json` | `claude-discord project add <alias> <path>`, or by answering the bot's question in `#ideas` |
+| Folders searched for projects | `projectRoots` in `<home>/config.json` (default `["~/Projects"]`) | Edit the file. |
+| A project's GitHub repository | The `origin` remote of the project folder | `git remote add origin ...` in the folder. |
+| Linked sessions, their channels and members | `<home>/sessions/` | `claude-discord link`, `channel invite`, `branch` |
+| Task model, effort and concurrency | `taskModel`, `taskEffort`, `taskConcurrency` in `<home>/config.json` | Edit the file. |
+| Cloud-enabled repositories | `cloud.repos` in `<home>/config.json` | `claude-discord cloud repo add <your-name/your-repo>` |
+| Routine fire URL | `<home>/cloud-routine.url` | `pbpaste > cloud-routine.url`, see [cloud.md](cloud.md). |
+| Routine token | `<home>/cloud-routine.token` | `pbpaste > cloud-routine.token`, see [cloud.md](cloud.md). |
+| Network secret for `discord.com` in the cloud environment | claude.ai, in the environment's settings | [cloud.md](cloud.md), step 1. |
+| Worker secrets `DISCORD_BOT_TOKEN`, `ROUTINE_URL`, `ROUTINE_TOKEN`, `CHECKER_CONFIG` | Cloudflare, per Worker | `bunx wrangler secret put <NAME> -c wrangler.local.toml`, see [cloud.md](cloud.md). |
+| KV namespace id (and optionally the Worker's name) | `checker/wrangler.local.toml`, ignored by git | `cd checker && bun run init <kv namespace id> [--name <worker name>]` |
+| The checker's copy of your projects and channels | `checker/config.json`, ignored by git | `claude-discord cloud checker-config` |
+| Routine name and the routine's saved prompt | claude.ai | Your choice. The name is not used by any code. |
 
 ## Message handling
 
@@ -146,7 +171,7 @@ The bridge remembers, for every linked channel and thread, the last message it h
 
 ## Tasks from #ideas and #feedback
 
-**Ideas.** Every message you write in `#ideas` is a task, except replies. A leading `[tag]` names the project; `(model)` right after it, or at the start, picks one of `opus`, `sonnet`, `haiku`, `fable` or `opusplan`. Tags match aliases first. Otherwise they match linked sessions by name and folders under `projectRoots` by their last two path parts: every word of the tag in order, case and punctuation ignored (`laptoptools-mantras` finds `laptop-tools/mantras`). When several fit, an exact name wins. No match, several matches or no tag: the bot asks with a numbered list, and your answer (a number, a path or a name) is remembered as an alias. In a project channel made by `#ideas`, anything you write outside threads is an idea for that project.
+**Ideas.** Every message you write in `#ideas` is a task, except replies. A leading `[tag]` names the project; `(model)` right after it, or at the start, picks one of `opus`, `sonnet`, `haiku`, `fable` or `opusplan`. Tags match aliases first. Otherwise they match linked sessions by name and folders under `projectRoots` by their last two path parts: every word of the tag in order, case and punctuation ignored (`desktools-widgets` finds `desk-tools/widgets`). When several fit, an exact name wins. No match, several matches or no tag: the bot asks with a numbered list, and your answer (a number, a path or a name) is remembered as an alias. In a project channel made by `#ideas`, anything you write outside threads is an idea for that project.
 
 **Notes.** A message with `(do not act on this)`, `(do not act)`, `(don't act on this)`, `(don't act)`, `(dont act)`, `(note)`, `(not yet)` or `(no action)` gets 📝 and is never acted on, unless you react 👍 to it.
 

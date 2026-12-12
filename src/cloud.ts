@@ -142,7 +142,7 @@ export async function cloudProblem(d: { github: GitHub; home: string; registry: 
   const repo = await repoOf(d.github, rec.cwd)
   if (!repo) return { text: `${rec.cwd} has no GitHub remote, so it cannot run in the cloud.` }
   if (!isCloudRepo(repo, config.cloud?.repos ?? [])) {
-    return { text: `${repo} is not attached to the cloud task. Add it to the discord-tasks routine on claude.ai, then run claude-discord cloud repo add ${repo}.` }
+    return { text: `${repo} is not attached to the cloud task. Add it to the cloud routine on claude.ai, then run claude-discord cloud repo add ${repo}.` }
   }
   return null
 }
