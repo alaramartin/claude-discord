@@ -11,7 +11,7 @@ crons = ["* * * * *"]
 [[kv_namespaces]]
 binding = "STATE"
 # Replace with the id printed by: bunx wrangler kv namespace create checker-state
-id = "REPLACE_WITH_KV_NAMESPACE_ID"
+id = "9c1bff727da1451e82f49f7b56e480bd"
 
 [observability]
 enabled = true
