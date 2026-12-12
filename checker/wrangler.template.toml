@@ -1,5 +1,5 @@
 # Template for the cloud checker's Wrangler configuration. Do not run Wrangler on this file.
-# `bun run init <kv namespace id>` writes wrangler.local.toml (git-ignored) from it. See docs/cloud.md.
+# `bun run init <kv namespace id>` writes wrangler.local.toml (git-ignored) from it. See SETUP.md.
 name = "claude-discord-checker"
 main = "src/index.ts"
 compatibility_date = "2026-11-01"

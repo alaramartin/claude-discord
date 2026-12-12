@@ -2,26 +2,9 @@
 
 claude-discord puts your Claude Code sessions in your own Discord server. Each linked session gets a private channel, and you and the people you invite can talk to Claude there while you keep using the same session on your Mac.
 
-It runs on macOS with Bun and the Claude Code CLI.
+It runs on macOS with Bun and the Claude Code CLI. To run your own copy, follow [SETUP.md](SETUP.md).
 
 This is an unofficial tool. Anthropic and Discord did not make it and do not support it. It reaches sessions through parts of Claude Code that are undocumented and can change, so a Claude Code update may break it.
-
-## What you need
-
-You run your own copy: your own Discord bot, your own server and, for cloud runs, your own Cloudflare Worker. Everything personal (tokens, ids, repository names) is stored outside the repository. [docs/reference.md](docs/reference.md#your-values) lists each value and where it lives.
-
-| Dependency | What it is for | Needed for |
-| --- | --- | --- |
-| macOS | The bridge runs as a LaunchAgent and reads Claude Code's files on your Mac. | Everything |
-| [Bun](https://bun.sh) | Runs the bridge and the `claude-discord` command. | Everything |
-| Claude Code with a Claude subscription | The sessions that Discord talks to. The `claude` command must work in your terminal. | Everything |
-| A Discord server and a Discord bot | Where the channels live. You create the bot yourself and keep its token in a file on your Mac. | Everything |
-| GitHub and the [`gh` CLI](https://cli.github.com), signed in | Pull requests for tasks from `#ideas` and `#feedback`, and checking whether they merged. | Tasks |
-| A claude.ai cloud environment and routine | The cloud sessions that run tasks while the Mac is closed. | Cloud runs |
-| The Claude GitHub App on each repository | Lets cloud sessions clone the repository and open pull requests. | Cloud runs |
-| A Cloudflare account (the free plan is enough) | Hosts the checker that starts cloud runs. | Cloud runs |
-
-Setup order: [Discord setup](docs/discord-setup.md) first, then [cloud runs](docs/cloud.md) if you want them.
 
 ## What you can do
 
@@ -34,25 +17,21 @@ Setup order: [Discord setup](docs/discord-setup.md) first, then [cloud runs](doc
 - Cut a channel off from Claude with one message.
 - Run tasks as Claude Code cloud sessions while the Mac is closed, and move a channel's work to the cloud and back.
 
-## Quick start
+## How it works
 
-Follow [docs/discord-setup.md](docs/discord-setup.md) to create the bot and the server. It ends with these commands:
+One process on your Mac, the bridge, stays connected to Discord with the bot's token. For each linked session it reads the session's transcript and posts the prompts you type and Claude's turn-ending replies to the session's channel. Messages from the channel go to the session one at a time. If the session is running, in the desktop app, a terminal or the background, the message goes in through its inbox. If nothing is running, the bridge runs one `claude -p --resume` turn. Either way the turn is added to the same conversation.
 
-```sh
-git clone <url of this repository> ~/Projects/claude-discord
-cd ~/Projects/claude-discord && bun install
-mkdir -p ~/.local/bin && ln -s "$PWD/bin/claude-discord" ~/.local/bin/claude-discord
-claude-discord setup --guild <server id> --owner <your user id>
-claude-discord bridge install      # runs the bridge now and at every login
-```
+Messages reach Claude with a label in front, such as `[Discord #site · Ana (member)] can you check the tests?`, so Claude knows who wrote what. Only Claude's final replies and files it sends are posted. Tool calls, their output and Claude's thinking stay on the Mac.
 
-Then, in any Claude Code session, say "create a Discord channel for this". Claude runs `claude-discord link` and a channel appears with the conversation so far. To link a session from a terminal instead, find it with `claude-discord sessions` and run `claude-discord link --session <id>`.
+The optional cloud part adds a small Cloudflare Worker that checks Discord every minute and starts cloud runs. The details are in [docs/reference.md](docs/reference.md) and [docs/cloud.md](docs/cloud.md).
 
 ## Everyday use
 
 **Talk to Claude.** Write in the channel. Claude's replies appear there, and so does anything you type to the same session on your Mac. Messages are handled one at a time, each as its own turn.
 
-**Bring someone in.** `claude-discord channel invite <their Discord username>`. If they are not in your server yet, the command prints an invite link to send them. `channel remove <username>` takes them out again.
+**Link a session.** Say "create a Discord channel for this" in any Claude Code session, and Claude links itself and creates the channel.
+
+**Bring someone in.** `claude-discord channel invite <their Discord username>` adds them. If they are not in your server yet, the command prints an invite link to send them. `channel remove <username>` takes them out again.
 
 **Branch off.** Ask Claude in the channel to branch, for example "branch this into a thread and try the other approach". It opens a thread with its own Claude session in its own git worktree, and that session answers in the thread.
 
@@ -126,9 +105,9 @@ The bridge only works while your Mac is on and awake. Discord keeps everything s
 
 ## In the cloud
 
-With the cloud set up (see [docs/cloud.md](docs/cloud.md)), tasks keep going while the Mac is closed. React ☁️ to an idea to run it as a Claude Code cloud session, or send `/cloud` in a project channel or thread to move its work there; `/local` brings it back. A small checker hosted on Cloudflare watches Discord every minute and starts the cloud runs, so the Mac is never woken. When an idea waits 10 minutes because the Mac is away, the bot asks whether to run it in the cloud.
+With the cloud set up, tasks keep going while the Mac is closed. React ☁️ to an idea to run it as a Claude Code cloud session, or send `/cloud` in a project channel or thread to move its work there; `/local` brings it back. A small checker hosted on Cloudflare watches Discord every minute and starts the cloud runs, so the Mac is never woken. When an idea waits 10 minutes because the Mac is away, the bot asks whether to run it in the cloud.
 
-Cloud runs report in Discord and end with a pull request. Write in their thread to steer them; a new run picks up where the last one stopped.
+Cloud runs report in Discord and end with a pull request. Write in their thread to steer them; a new run picks up where the last one stopped. [docs/cloud.md](docs/cloud.md) describes how they behave.
 
 ## Owner and members
 
@@ -137,24 +116,6 @@ You are the owner. You decide who is in each channel, and only you can change th
 Only you can close or rename a thread, or move work to the cloud and back.
 
 Members you invite can talk to Claude in that channel and its threads, ask for branches and use `/status`.
-
-## Making it yours
-
-These are the settings that exist. The first group is in `~/.claude/channels/claude-discord/config.json`; see [Settings](docs/reference.md#settings) for the full list.
-
-| What | Where |
-| --- | --- |
-| The model and effort tasks use (`taskModel`, `taskEffort`), and how many run at once (`taskConcurrency`) | `config.json`. A single idea can name its model, for example `(opus)`. |
-| How long a missed message waits before the bot asks (`catchUpAskAfterMinutes`) | `config.json` |
-| Progress messages during long turns (`progressUpdates`) | `config.json` |
-| Folders searched for projects (`projectRoots`) and project tags | `config.json`, `claude-discord project add` |
-| Where an idea's thread goes (`ideaThreads`) | `config.json` |
-| Channel names | `claude-discord ideas create --name <name>`, `feedback create --name <name>`, `link --channel-name <name>` |
-| The bot's name and avatar | The Discord developer portal |
-| The model cloud runs use, the routine's name and its repositories | The routine on claude.ai |
-| The checker's Worker name | `bun run init <kv namespace id> --name <worker name>` in `checker/` |
-
-Cloud timings (the 10-minute wait before the bot offers a cloud run, the two minutes before the checker takes a `/cloud`) are constants in `src/cloud-core.ts`. Change them there and deploy the checker again.
 
 ## Limits
 
@@ -166,4 +127,4 @@ Cloud timings (the 10-minute wait before the bot offers a cloud run, the two min
 - Only Claude's final replies are posted. Tool calls, their output and Claude's thinking stay on your Mac.
 - Pull requests from tasks are not merged by the bot, but nothing technical stops a session from pushing to your default branch. Turn on branch protection on GitHub.
 
-The full command list, settings, the list of per-person values and detailed rules are in [docs/reference.md](docs/reference.md).
+The full command list, settings and detailed rules are in [docs/reference.md](docs/reference.md). To set it up for yourself, see [SETUP.md](SETUP.md).

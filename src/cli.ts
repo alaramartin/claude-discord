@@ -761,7 +761,7 @@ async function cloud(p: Parsed, sub: string | undefined, rest: string[], deps: C
         deps.out(
           configInSync(path, want)
             ? `Checker configuration: ${path} is up to date. Upload it again only if you have not since writing it.`
-            : `Checker configuration: ${existsSync(path) ? `${path} is out of date` : 'not written'}; run claude-discord cloud checker-config, then upload it (see docs/cloud.md).`,
+            : `Checker configuration: ${existsSync(path) ? `${path} is out of date` : 'not written'}; run claude-discord cloud checker-config, then upload it (see SETUP.md).`,
         )
       } catch (err) {
         deps.out(`Checker configuration: could not check (${err instanceof Error ? err.message : err})`)
