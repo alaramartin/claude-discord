@@ -4,12 +4,13 @@ import { createActivity, SQUARE, type MessageRef } from './activity'
 import { turnSignal } from './turns'
 import { findLive, hostOf, inject as injectSocket, liveSessions, type LiveSession } from './inbox'
 import { NOT_OWNER, planControl, type ControlCommand } from './control'
-import { branchSlug, CLOSE_TIMEOUT_MS, CLOSE_USAGE, closingNote, matchThreads, openThreads, threadList, type ThreadChoice } from './close'
+import { branchSlug, CLOSE_TIMEOUT_MS, CLOSE_USAGE, closingNote, matchThreads, openThreads, RENAME_USAGE, renameFailure, threadList, type ThreadChoice } from './close'
 import { cleanName, neutralise } from './label'
 import { chunk, MAX_CHUNK_LIMIT } from './format'
 import { route, isPaused, projectRecord } from './routing'
 import { setProjectPaused, type Registry, type SessionRecord } from './registry'
 import type { Runner } from './runner'
+import { tidyThreadName, type RenameResult } from './discord-api'
 import {
   classify,
   findTranscript,
@@ -64,6 +65,8 @@ export type ChatPort = {
   userName(userId: string): Promise<string>
   /** Archive and lock a thread. Without the Manage Threads permission the thread is only archived (`locked` false). */
   closeThread(threadId: string): Promise<{ locked: boolean }>
+  /** Rename a thread; see DiscordApi.renameThread. */
+  renameThread(threadId: string, name: string, opts: { closed: boolean }): Promise<RenameResult>
 }
 
 export type BridgeDeps = {
@@ -144,6 +147,7 @@ export function loggedChat(chat: ChatPort, log: (line: string) => void, recordOf
     edit: (chatId, messageId, text) => wrap('edit', chatId, () => chat.edit(chatId, messageId, text), () => `message ${messageId}`),
     delete: (chatId, messageId) => wrap('delete', chatId, () => chat.delete(chatId, messageId), () => `message ${messageId}`),
     closeThread: (threadId) => wrap('archive', threadId, () => chat.closeThread(threadId), (r) => (r.locked ? 'locked' : 'not locked')),
+    renameThread: (threadId, name, opts) => wrap('rename', threadId, () => chat.renameThread(threadId, name, opts), (r) => (r.ok ? 'renamed' : `not renamed (${r.reason})`)),
   }
 }
 
@@ -350,6 +354,7 @@ export function createBridge(deps: BridgeDeps) {
     const session = registry.get(name)
     if (!session) return
     if (cmd.kind === 'close') return closeCommand(msg, cmd.name, session, ownerId)
+    if (cmd.kind === 'rename') return renameCommand(msg, cmd.arg, session, ownerId)
     const proc = live(session)
     const host = hostOf(proc)
     const path = host !== 'none' && cmd.kind === 'status' ? findTranscript(claudeHome, session.claudeSessionId) : null
@@ -395,7 +400,7 @@ export function createBridge(deps: BridgeDeps) {
     const project = projectRecord(session, records)
     const choices = async (): Promise<ThreadChoice[]> =>
       project
-        ? Promise.all(openThreads(project.name, records, isTask).map(async (rec) => ({ rec, label: await chat.chatName(rec.threadId!).catch(() => branchSlug(rec)) })))
+        ? Promise.all(openThreads(project.name, records, isTask).map(async (rec) => ({ rec, label: await threadLabel(rec) })))
         : []
     if (!name) {
       if (session.kind === 'thread' && session.threadId === msg.chatId) {
@@ -426,6 +431,72 @@ export function createBridge(deps: BridgeDeps) {
     const hit = hits[0]
     const closed = await closeThread(hit.rec.name)
     if (closed && msg.chatId !== hit.rec.threadId) await chat.send(msg.chatId, `Closed the thread ${hit.label}.`)
+  }
+
+  /** A thread's name as people see it: the one it was renamed to, else Discord's. */
+  async function threadLabel(rec: SessionRecord): Promise<string> {
+    return rec.threadName ?? (await chat.chatName(rec.threadId!).catch(() => branchSlug(rec)))
+  }
+
+  /**
+   * `/rename <new name>` in a thread, or `/rename <thread name> to <new name>` in the project channel.
+   * Only the Discord name changes. A closed thread is renamed and stays archived, locked and quiet.
+   */
+  async function renameCommand(msg: ChatMessage, arg: string, session: SessionRecord, ownerId: string): Promise<void> {
+    if (msg.authorId !== ownerId) {
+      await chat.send(msg.chatId, NOT_OWNER)
+      return
+    }
+    const records = registry.list()
+    const project = projectRecord(session, records)
+    const choices = async (): Promise<ThreadChoice[]> =>
+      project
+        ? Promise.all(
+            records
+              .filter((r) => r.kind === 'thread' && r.parent === project.name && r.threadId)
+              .map(async (rec) => ({ rec, label: await threadLabel(rec) })),
+          )
+        : []
+    const usage = async () => `${RENAME_USAGE} ${threadList(await choices())}`
+    let target: SessionRecord
+    let wanted: string
+    if (session.kind === 'thread' && session.threadId === msg.chatId) {
+      target = session
+      wanted = arg
+    } else if (msg.parentId) {
+      await chat.send(msg.chatId, 'Only threads that belong to a session can be renamed.')
+      return
+    } else {
+      const m = /^(.+?)\s+to\s+(.+)$/is.exec(arg)
+      if (!m) {
+        await chat.send(msg.chatId, await usage())
+        return
+      }
+      const all = await choices()
+      const hits = matchThreads(m[1], all)
+      if (hits.length !== 1) {
+        await chat.send(msg.chatId, hits.length ? `"${m[1]}" fits more than one thread; use the full name. ${threadList(hits)}` : `No thread matches "${m[1]}". ${threadList(all)}`)
+        return
+      }
+      target = hits[0].rec
+      wanted = m[2]
+    }
+    // Replies about a closed thread go to the project channel; posting in the thread would reopen it.
+    const replyTo = target.closedAt && msg.chatId === target.threadId ? (target.channelId ?? msg.chatId) : msg.chatId
+    const name = tidyThreadName(wanted)
+    if (!name) {
+      await chat.send(replyTo, `Thread names are 1 to 100 characters. ${await usage()}`)
+      return
+    }
+    const r = await chat.renameThread(target.threadId!, name, { closed: !!target.closedAt }).catch((err): RenameResult => ({ ok: false, reason: 'error', message: err instanceof Error ? err.message : String(err) }))
+    if (!r.ok) {
+      await chat.send(replyTo, renameFailure(r))
+      return
+    }
+    registry.update(target.name, { threadName: r.name })
+    log(`${target.name}: thread renamed`)
+    const what = target.closedAt ? 'the closed thread' : msg.chatId === target.threadId ? 'this thread' : 'the thread'
+    await chat.send(replyTo, `Renamed ${what} to ${r.name}.${r.leftOpen ? ' It could not be archived again; the owner can archive it in Discord.' : ''}`)
   }
 
   const within = (path: string, dir: string) => path === dir || path.startsWith(dir.endsWith('/') ? dir : `${dir}/`)

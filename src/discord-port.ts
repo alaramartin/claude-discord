@@ -59,7 +59,8 @@ export function createDiscordPort(
     return ch
   }
 
-  const port: ChatPort = {
+  /** Renames go through DiscordApi instead, which reports a rate limit at once. */
+  const port: Omit<ChatPort, 'renameThread'> = {
     async send(chatId, text) {
       const ch = await sendable(chatId)
       const sent = await ch.send({ content: text, allowedMentions: { parse: [] } })

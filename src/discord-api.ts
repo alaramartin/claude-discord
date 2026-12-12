@@ -110,18 +110,38 @@ export type DiscordApi = {
   getChannelName(channelId: string): Promise<string>
   /** Display name of a user: global name, else username. */
   getUserName(userId: string): Promise<string>
+  /**
+   * Rename a thread without waiting out a rate limit. An archived thread is unarchived for the rename
+   * and archived again; with `closed`, the thread always ends archived and locked.
+   */
+  renameThread(threadId: string, name: string, opts: { closed: boolean }): Promise<RenameResult>
+}
+
+export type RenameResult =
+  | { ok: true; name: string; /** Set when the thread could not be archived again afterwards. */ leftOpen?: boolean }
+  | { ok: false; reason: 'rate-limited'; retryAfterMs: number }
+  | { ok: false; reason: 'permission'; permission: string }
+  | { ok: false; reason: 'error'; message: string }
+
+/** A thread name as Discord takes it: spaces tidied, 1 to 100 characters. Null when it does not fit. */
+export function tidyThreadName(raw: string): string | null {
+  const name = raw.replace(/\s+/g, ' ').trim()
+  return name.length >= 1 && name.length <= 100 ? name : null
 }
 
 export class DiscordApiError extends Error {
   status: number
   code?: number
   hint?: string
-  constructor(message: string, status: number, code?: number, hint?: string) {
+  /** For a 429: how long Discord asks to wait, ms. */
+  retryAfterMs?: number
+  constructor(message: string, status: number, code?: number, hint?: string, retryAfterMs?: number) {
     super(message)
     this.name = 'DiscordApiError'
     this.status = status
     this.code = code
     this.hint = hint
+    this.retryAfterMs = retryAfterMs
   }
 }
 
@@ -181,7 +201,7 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
   async function request<T>(
     method: string,
     path: string,
-    opts: { body?: unknown; form?: () => FormData; needs: string },
+    opts: { body?: unknown; form?: () => FormData; needs: string; /** A 429 is thrown at once instead of waited out. */ noRetry?: boolean },
   ): Promise<T> {
     const headers: Record<string, string> = { Authorization: `Bot ${token}` }
     let body: string | undefined
@@ -192,9 +212,10 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
     for (let attempt = 0; ; attempt++) {
       // A multipart body is built fresh for each attempt; fetch sets its Content-Type with the boundary.
       const res = await fetchImpl(`${BASE}${path}`, { method, headers, body: opts.form ? opts.form() : body })
-      if (res.status === 429 && attempt < MAX_RETRIES) {
-        const data = (await res.json().catch(() => ({}))) as { retry_after?: number }
+      if (res.status === 429 && (attempt < MAX_RETRIES || opts.noRetry)) {
+        const data = (await res.json().catch(() => ({}))) as { retry_after?: number; message?: string }
         const seconds = typeof data.retry_after === 'number' ? data.retry_after : 1
+        if (opts.noRetry) throw new DiscordApiError(`Discord API 429: ${data.message ?? 'rate limited'}`, 429, undefined, undefined, Math.max(0, seconds) * 1000)
         await sleep(Math.max(0, seconds) * 1000)
         continue
       }
@@ -405,6 +426,36 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
     async getChannelName(channelId) {
       const ch = await request<{ name?: string }>('GET', `/channels/${channelId}`, { needs: 'View Channels' })
       return ch.name ?? channelId
+    },
+
+    async renameThread(threadId, name, opts) {
+      const path = `/channels/${threadId}`
+      const needs = 'Manage Threads'
+      try {
+        const ch = await request<{ thread_metadata?: { archived?: boolean; locked?: boolean } }>('GET', path, { needs: 'View Channels' })
+        const archived = !!ch.thread_metadata?.archived
+        const lock = opts.closed || !!ch.thread_metadata?.locked
+        if (archived) await request('PATCH', path, { body: { archived: false }, needs })
+        let renamed: { name?: string }
+        let leftOpen = false
+        try {
+          renamed = await request<{ name?: string }>('PATCH', path, { body: { name }, needs, noRetry: true })
+        } finally {
+          if (archived || opts.closed) {
+            try {
+              await request('PATCH', path, { body: { archived: true, locked: lock }, needs })
+            } catch {
+              // Without Manage Threads the bot can still archive a thread it created, unlocked.
+              await request('PATCH', path, { body: { archived: true }, needs }).catch(() => (leftOpen = true))
+            }
+          }
+        }
+        return { ok: true, name: renamed.name ?? name, ...(leftOpen ? { leftOpen } : {}) }
+      } catch (err) {
+        if (err instanceof DiscordApiError && err.status === 429) return { ok: false, reason: 'rate-limited', retryAfterMs: err.retryAfterMs ?? 600_000 }
+        if (err instanceof DiscordApiError && (err.code === 50013 || err.code === 50001)) return { ok: false, reason: 'permission', permission: needs }
+        return { ok: false, reason: 'error', message: err instanceof Error ? err.message : String(err) }
+      }
     },
 
     async getUserName(userId) {

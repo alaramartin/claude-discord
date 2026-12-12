@@ -14,8 +14,10 @@ const log = (line: string) => process.stdout.write(`${new Date().toISOString()} 
 
 /** Connect to Discord and run the bridge until the process is stopped. */
 async function runBridge(token: string): Promise<void> {
-  let port: ChatPort | null = null
-  const ready = (): ChatPort => {
+  let port: Omit<ChatPort, 'renameThread'> | null = null
+  /** Renames go through plain REST, which reports a rate limit at once instead of waiting it out. */
+  const restApi = createDiscordApi(token)
+  const ready = (): Omit<ChatPort, 'renameThread'> => {
     if (!port) throw new Error('not connected to Discord yet')
     return port
   }
@@ -28,6 +30,7 @@ async function runBridge(token: string): Promise<void> {
     chatName: (chatId) => ready().chatName(chatId),
     userName: (userId) => ready().userName(userId),
     closeThread: (threadId) => ready().closeThread(threadId),
+    renameThread: (threadId, name, opts) => restApi.renameThread(threadId, name, opts),
   }
   const registry = openRegistry(homeDir())
   const runner = createRunner('claude', { claudeHome: claudeHome(), log })

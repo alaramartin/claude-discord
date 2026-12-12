@@ -38,6 +38,8 @@ Then, in any Claude Code session, say "create a Discord channel for this". Claud
 
 **Close a thread.** Send `/close` or `close this thread` in the thread, or `/close <thread name>` in the project channel. The bot stops the thread's session, keeps its git branch, posts a short note and archives the thread. A worktree with uncommitted or unpushed work stays where it is, and the note says so.
 
+**Rename a thread.** Send `/rename <new name>` in the thread, or `/rename <thread name> to <new name>` in the project channel, for example `/rename fix to closed-fix`. Only the Discord name changes. Closed threads can be renamed too and stay closed.
+
 **Check or change the session.** Type these in the channel:
 
 | Message | What it does |
@@ -49,6 +51,7 @@ Then, in any Claude Code session, say "create a Discord channel for this". Claud
 | `cut off from claude` | Stops everything between the channel (and its threads) and Claude. |
 | `reconnect to claude` | Turns it back on. |
 | `/close`, `close this thread` | In a branch thread: closes it. In the channel, `/close <thread name>`. |
+| `/rename <new name>` | Renames the thread it is sent in. In the channel, `/rename <thread name> to <new name>`. |
 
 Commands work with `!` as well as `/`. From your Mac, `claude-discord set model|effort|mode <value>` and `claude-discord channel off|on` do the same.
 
@@ -103,7 +106,7 @@ The bridge only works while your Mac is on and awake. Discord keeps everything s
 
 You are the owner. You decide who is in each channel, and only you can change the model, effort or mode, cut a channel off or turn it back on, approve feedback, and answer the bot's questions. Only you can ask Claude to look at or control your computer, or send files from outside the project.
 
-Only you can close a thread.
+Only you can close or rename a thread.
 
 Members you invite can talk to Claude in that channel and its threads, ask for branches and use `/status`.
 

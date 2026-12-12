@@ -62,9 +62,12 @@ export function route(msg: InboundMessage, records: SessionRecord[], config: Con
 
   const target = chatOwner(msg, records)
   if (!target) return { drop: 'no session for this chat' }
-  if (target.closedAt) return { drop: 'closed thread' }
-
   const isOwner = msg.authorId === config.ownerId
+  if (target.closedAt) {
+    // A closed thread hears only the owner renaming it.
+    const cmd = isOwner ? parseControl(msg.content) : null
+    return cmd?.kind === 'rename' ? { control: cmd, session: target.name } : { drop: 'closed thread' }
+  }
   if (!isOwner && !membersOf(target, records).includes(msg.authorId)) return { drop: 'not a member' }
 
   const cmd = parseControl(msg.content)

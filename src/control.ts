@@ -14,6 +14,8 @@ export type ControlCommand =
   | { kind: 'effort-invalid'; raw: string }
   | { kind: 'status' }
   | { kind: 'close'; name?: string }
+  /** Everything after /rename; what it means depends on where it was sent. */
+  | { kind: 'rename'; arg: string }
 
 const MODE_WORDS: Record<string, PermissionMode> = {
   auto: 'auto',
@@ -44,7 +46,7 @@ export function parseControl(content: string): ControlCommand | null {
   if (RECONNECT_RE.test(text)) return { kind: 'reconnect' }
   if (CLOSE_RE.test(text)) return { kind: 'close' }
 
-  const m = /^[/!](mode|model|effort|status|close)(?:\s+([\s\S]*))?$/i.exec(text)
+  const m = /^[/!](mode|model|effort|status|close|rename)(?:\s+([\s\S]*))?$/i.exec(text)
   if (!m) return null
   const cmd = m[1].toLowerCase()
   const arg = (m[2] ?? '').trim()
@@ -54,6 +56,8 @@ export function parseControl(content: string): ControlCommand | null {
       return arg ? null : { kind: 'status' }
     case 'close':
       return arg ? { kind: 'close', name: arg } : { kind: 'close' }
+    case 'rename':
+      return { kind: 'rename', arg }
     case 'mode': {
       const mode = parseModeWord(arg)
       if (mode === 'bypass') return { kind: 'mode-bypass' }
@@ -180,7 +184,8 @@ export function planControl(
       return { reply: lines.join('\n') }
     }
     case 'close':
-      // The bridge closes threads itself (see closeCommand); there is nothing to plan.
+    case 'rename':
+      // The bridge closes and renames threads itself (see closeCommand and renameCommand).
       return {}
     case 'mode-bypass':
       return { reply: BYPASS_REFUSED }

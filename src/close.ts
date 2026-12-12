@@ -3,6 +3,7 @@ import { tokens } from './projects'
 import { HOST_LABEL, type Host } from './inbox'
 import type { SessionRecord } from './registry'
 import type { WorktreeState } from './runner'
+import type { RenameResult } from './discord-api'
 
 /** How long a requested close waits for the session to be free before it closes anyway. */
 export const CLOSE_TIMEOUT_MS = 10 * 60_000
@@ -27,7 +28,7 @@ export function branchSlug(rec: SessionRecord): string {
 export function matchThreads(name: string, choices: ThreadChoice[]): ThreadChoice[] {
   const want = tokens(name)
   if (want.length === 0) return []
-  const namesOf = (c: ThreadChoice) => [c.label, branchSlug(c.rec), c.rec.name]
+  const namesOf = (c: ThreadChoice) => [c.label, ...(c.rec.threadName ? [c.rec.threadName] : []), branchSlug(c.rec), c.rec.name]
   const exact = choices.filter((c) => namesOf(c).some((n) => tokens(n).join('') === want.join('')))
   if (exact.length) return exact
   return choices.filter((c) =>
@@ -45,6 +46,22 @@ export function threadList(choices: ThreadChoice[]): string {
 }
 
 export const CLOSE_USAGE = 'To close a branch thread, send /close inside it, or /close <thread name> here.'
+
+export const RENAME_USAGE = 'To rename a thread, send /rename <new name> inside it, or /rename <thread name> to <new name> here.'
+
+/** What the owner is told when Discord does not rename a thread. */
+export function renameFailure(r: Exclude<RenameResult, { ok: true }>): string {
+  switch (r.reason) {
+    case 'rate-limited': {
+      const minutes = Math.max(1, Math.ceil(r.retryAfterMs / 60_000))
+      return `Discord allows two renames per thread every ten minutes. Try again in ${minutes} minute${minutes === 1 ? '' : 's'}.`
+    }
+    case 'permission':
+      return `Could not rename the thread: the bot needs the ${r.permission} permission in this server.`
+    case 'error':
+      return `Could not rename the thread: ${r.message}`
+  }
+}
 
 /** The note posted in a thread as it closes. */
 export function closingNote(o: { rec: SessionRecord; tree: WorktreeState | null; host: Host; stopFailed?: boolean }): string {

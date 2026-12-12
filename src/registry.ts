@@ -34,6 +34,8 @@ export type SessionRecord = {
   closeRequestedAt?: string
   /** Thread only: when the thread was closed. Nothing is delivered or posted for a closed thread. */
   closedAt?: string
+  /** Thread only: the thread's Discord name, set when it is renamed. */
+  threadName?: string
 }
 
 export type Config = {

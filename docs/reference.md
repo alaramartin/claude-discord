@@ -21,6 +21,7 @@ Messages reach Claude with a label in front, such as `[Discord #site · Ana (mem
 | `branch <name> [--session s] [--from-message id] [--task text] [--model m] [--effort e] [--mode auto\|edits\|ask\|plan] [--adopt <id>]` | Starts a thread in the project channel and a background session forked from the project's conversation, in a git worktree when the folder is a repository. Model, effort and mode default to the project's; bypass is refused. You and the project's members are added to the thread. |
 | `branch <name> --adopt <id>` | Backs the thread with a session that already runs instead, for example a child session in the Claude desktop app. `<id>` is a Claude session id or a desktop id (`local_…`); the command waits about 10 seconds for the session to appear. Nothing is launched and nothing the session did before is posted. Model, effort and mode are saved but not applied. |
 | `branch close [<name>]` | Asks the bridge to close a branch thread: the session's own thread when run inside a branch session, otherwise the named one (matched loosely, like `#ideas` tags). The bridge closes it once the session is free, or after 10 minutes. See "Closing a thread" below. |
+| `branch rename [<name>] <new name>` | Renames a thread on Discord: the session's own thread when run inside a thread session with only a new name, otherwise the named one. Quote names with spaces. See "Renaming a thread" below. |
 | `send <file>... [--text caption] [--outside-project] [--session s]` | Posts files with an optional caption to the session's channel, or a branch's thread. See the path rules below. |
 | `prime [--session s]` | Sends the current rules for Discord messages to a linked session again. Only Claude's one-line reply is posted. |
 | `channel invite <handle>` / `channel remove <handle>` | Adds or removes a person on the project channel and all its branch threads. |
@@ -50,6 +51,8 @@ Handled by the bridge, never given to Claude. They start with `/` or `!` and are
 | `reconnect to claude`, `/reconnect` | owner | Turns it back on, from the channel or any of its threads. Nothing from the cut-off time is delivered or posted. |
 | `/close`, `close this thread` | owner | In a branch thread, closes that thread. |
 | `/close <thread name>` | owner | In the project channel, closes the named branch thread. The name is matched loosely against the thread's name and branch name; when nothing or more than one thread fits, the bot lists the open threads. `/close` alone in the channel shows how to use it. |
+| `/rename <new name>` | owner | In a thread that belongs to a session, renames that thread. Works in a closed thread too. |
+| `/rename <thread name> to <new name>` | owner | In the project channel, renames the named thread, matched like `/close`. The text before the first ` to ` is the thread; the rest is the new name. Without ` to `, or when nothing fits, the bot replies with usage and the project's threads. |
 
 While a project is cut off, everything sent in its chats is ignored except the owner's reconnect. Settings changes follow the same rules as `set` above.
 
@@ -64,6 +67,15 @@ Closing applies to branch threads only. Project channels, and task threads from 
 - The record is marked closed (`closedAt`). Messages in the thread are ignored, nothing more is posted, and squares and progress messages still showing for it are removed. `list` shows it as closed.
 
 Sessions are told they may run `branch close` when the owner asks in the session itself or in a message labelled `(owner)`, and never for a `(member)`.
+
+## Renaming a thread
+
+Renaming changes only the thread's name on Discord. The git branch, the worktree and the session stay as they are. The new name is saved on the record (`threadName`), and `list`, `/close`, `/rename` and `branch close` find the thread by it as well as by its branch and record names.
+
+- Names are tidied (runs of spaces become one, ends trimmed) and must be 1 to 100 characters.
+- Discord allows two renames per thread every ten minutes. Past that, the bot replies with how many minutes to wait and does not retry.
+- A closed thread is unarchived for the rename and archived and locked again straight after. Nothing is delivered from it or posted to it meanwhile, and the bot's reply goes to the project channel. Unarchiving a locked thread, and renaming a thread the bot did not create, need the Manage Threads permission; without it the bot says so.
+- Task threads from `#ideas` and `#feedback` can be renamed from inside the thread. The task engine finds them by id, so the name does not matter to it.
 
 ## Settings
 

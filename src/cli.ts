@@ -6,7 +6,7 @@ import { expandHome } from './projects'
 import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'fs'
 import { homedir } from 'os'
 import { Glob } from 'bun'
-import { createDiscordApi, DiscordApiError, type DiscordApi } from './discord-api'
+import { createDiscordApi, DiscordApiError, tidyThreadName, type DiscordApi } from './discord-api'
 import {
   EFFORTS,
   loadEnvFile,
@@ -24,7 +24,7 @@ import { findLive, hostOf, HOST_LABEL, liveSessions } from './inbox'
 import { noteSessionId } from './bridge'
 import { sendToSession } from './send'
 import { branchSession, findRecord, linkSession, primeSession, type LinkDeps } from './link'
-import { branchSlug, CLOSE_TIMEOUT_MS, matchThreads, openThreads } from './close'
+import { branchSlug, CLOSE_TIMEOUT_MS, matchThreads, openThreads, renameFailure } from './close'
 import { run, type Runner } from './runner'
 import { readTail, transcriptInfo } from './transcript'
 import { LABEL, logPath, plistPath, plistText } from './launchd'
@@ -64,6 +64,7 @@ const USAGE = `usage: claude-discord <command>
   unlink <name>
   branch <name> [--session s] [--from-message id] [--task text] [--model m] [--effort e] [--mode auto|edits|ask|plan] [--adopt <session id>]
   branch close [<name>]                     close a branch thread (inside a branch session, its own)
+  branch rename [<name>] <new name>         rename a thread on Discord (inside a branch session, its own)
   send <file>... [--text caption] [--outside-project] [--session s]
                                             post images or files to the session's channel or thread
   prime [--session s]                       send the current Discord rules to a linked session again
@@ -154,6 +155,7 @@ async function dispatch(argv: string[], deps: CliDeps): Promise<void> {
       return unlink(sub, deps, reg)
     case 'branch':
       if (sub === 'close') return branchClose(p, rest[0], deps, reg)
+      if (sub === 'rename') return branchRename(p, rest, deps, reg)
       return branch(p, sub, deps, reg)
     case 'send':
       return send(p, deps, reg)
@@ -503,18 +505,7 @@ async function branchClose(p: Parsed, name: string | undefined, deps: CliDeps, r
     if (!here) fail('usage: claude-discord branch close <name>, or run it inside a branch session to close its own thread')
     rec = here
   } else {
-    rec = reg.get(name)
-    if (!rec) {
-      const records = reg.list()
-      const projects = here ? [projectOf(here)] : records.filter((r) => r.kind === 'project').map((r) => r.name)
-      const open = projects.flatMap((pr) => openThreads(pr, records, isTask))
-      const hits = matchThreads(name!, open.map((r) => ({ rec: r, label: branchSlug(r) })))
-      if (hits.length !== 1) {
-        const names = open.map((r) => r.name).join(', ') || 'none'
-        fail(`${hits.length ? `"${name}" fits more than one thread` : `no open branch thread matches "${name}"`}. Open branch threads: ${names}`)
-      }
-      rec = hits[0].rec
-    }
+    rec = threadByName(reg, here, name!, (pr, records) => openThreads(pr, records, isTask), 'open branch thread')
   }
   if (rec!.kind !== 'thread' || !rec!.threadId) fail(`${rec!.name} is a project channel, not a branch thread; only branch threads can be closed`)
   if (rec!.closedAt) fail(`the thread of ${rec!.name} is already closed`)
@@ -526,6 +517,52 @@ async function branchClose(p: Parsed, name: string | undefined, deps: CliDeps, r
   } else {
     deps.out(`The thread of ${rec!.name} closes once its session is free (at most ${minutes} minutes). Its branch is kept.`)
   }
+}
+
+/**
+ * A thread record by its record name, or by a name matched loosely among the threads `pick` gives for
+ * the caller's project (every project when run outside a linked session).
+ */
+function threadByName(
+  reg: Registry,
+  here: SessionRecord | null,
+  name: string,
+  pick: (project: string, records: SessionRecord[]) => SessionRecord[],
+  what: string,
+): SessionRecord {
+  const exact = reg.get(name)
+  if (exact) return exact
+  const records = reg.list()
+  const projects = here ? [projectOf(here)] : records.filter((r) => r.kind === 'project').map((r) => r.name)
+  const pool = projects.flatMap((pr) => pick(pr, records))
+  const hits = matchThreads(name, pool.map((r) => ({ rec: r, label: r.threadName ?? branchSlug(r) })))
+  if (hits.length !== 1) {
+    const names = pool.map((r) => (r.threadName ? `${r.name} (${r.threadName})` : r.name)).join(', ') || 'none'
+    fail(`${hits.length ? `"${name}" fits more than one thread` : `no ${what} matches "${name}"`}. Threads: ${names}`)
+  }
+  return hits[0].rec
+}
+
+/** Rename a thread on Discord. The branch, worktree and session stay as they are. */
+async function branchRename(p: Parsed, args: string[], deps: CliDeps, reg: Registry): Promise<void> {
+  const usage = 'usage: claude-discord branch rename [<thread name>] "<new name>" (with only a new name inside a branch session, it renames that thread)'
+  if (args.length < 1 || args.length > 2) fail(usage)
+  const key = flag(p, 'session') ?? deps.env.CLAUDE_CODE_SESSION_ID
+  const here = key ? findRecord(reg, key) : null
+  let rec: SessionRecord
+  if (args.length === 1) {
+    if (!here) fail(usage)
+    rec = here!
+  } else {
+    rec = threadByName(reg, here, args[0], (pr, records) => records.filter((r) => r.kind === 'thread' && r.parent === pr && r.threadId), 'thread')
+  }
+  if (rec.kind !== 'thread' || !rec.threadId) fail(`${rec.name} is a project channel, not a thread; only threads are renamed here`)
+  const name = tidyThreadName(args.at(-1)!)
+  if (!name) fail('thread names are 1 to 100 characters')
+  const r = await deps.makeApi(token(deps)).renameThread(rec.threadId!, name!, { closed: !!rec.closedAt })
+  if (!r.ok) fail(renameFailure(r))
+  reg.update(rec.name, { threadName: r.ok ? r.name : name! })
+  deps.out(`Renamed the thread of ${rec.name} to ${r.ok ? r.name : name}.${rec.closedAt ? ' It stays closed.' : ''}${r.ok && r.leftOpen ? ' It could not be archived again; archive it in Discord.' : ''}`)
 }
 
 async function send(p: Parsed, deps: CliDeps, reg: Registry): Promise<void> {
@@ -664,7 +701,7 @@ async function list(deps: CliDeps, reg: Registry): Promise<void> {
   for (const r of records) {
     const host = hostOf(findLive(deps.claudeHome, r.claudeSessionId, deps.isAlive))
     rows.push([
-      r.name,
+      r.threadName ? `${r.name} (#${r.threadName})` : r.name,
       r.kind === 'thread' ? `thread of ${r.parent}${r.closedAt ? ' (closed)' : r.closeRequestedAt ? ' (closing)' : ''}` : 'project',
       (r.kind === 'thread' ? r.threadId : r.channelId) ?? '-',
       r.paused ? 'yes' : 'no',

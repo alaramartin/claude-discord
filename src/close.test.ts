@@ -3,9 +3,11 @@ import { existsSync, mkdirSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { createBridge, type ChatMessage } from './bridge'
 import { runCli, type CliDeps } from './cli'
+import { createDiscordApi } from './discord-api'
 import { matchThreads } from './close'
 import { NOT_OWNER, parseControl } from './control'
 import { openRegistry, type Registry } from './registry'
+import type { RenameResult } from './discord-api'
 import { createRunner, run, type WorktreeState } from './runner'
 import { entry, fakeApi, fakeChat, fakeClaudeHome, fakeRunner, record, tempDir } from './testing'
 
@@ -46,8 +48,10 @@ const msg = (m: Partial<ChatMessage>): ChatMessage => ({
 
 const clean: WorktreeState = { path: TREE, branch: 'worktree-fix', dirty: false, unpushed: 0, removed: true }
 
-function setup(opts: { tree?: (cwd: string, remove: boolean) => WorktreeState | null; closeTimeoutMs?: number; isTask?: (n: string) => boolean } = {}) {
-  const { chat, posted, closedThreads, reactions } = fakeChat({ C1: 'proj', T1: 'fix', T2: 'docs pass' })
+function setup(
+  opts: { tree?: (cwd: string, remove: boolean) => WorktreeState | null; closeTimeoutMs?: number; isTask?: (n: string) => boolean; rename?: (threadId: string, name: string) => RenameResult } = {},
+) {
+  const { chat, posted, closedThreads, reactions, renames } = fakeChat({ C1: 'proj', T1: 'fix', T2: 'docs pass' }, { rename: opts.rename })
   const { runner, calls } = fakeRunner({ closeWorktree: opts.tree ?? ((_cwd, remove) => ({ ...clean, removed: remove })) })
   home.live({ pid: 5151, sessionId: TSID, cwd: TREE, name: 'proj--fix', kind: 'bg', status: 'idle', jobId: 'feed0001', messagingSocketPath: '/tmp/none.sock' })
   const bridge = createBridge({
@@ -63,7 +67,7 @@ function setup(opts: { tree?: (cwd: string, remove: boolean) => WorktreeState | 
     isTask: opts.isTask,
     inject: async (_sock, text, id) => id,
   })
-  return { bridge, posted, closedThreads, reactions, calls }
+  return { bridge, posted, closedThreads, reactions, calls, renames }
 }
 
 describe('parsing', () => {
@@ -74,6 +78,7 @@ describe('parsing', () => {
     expect(parseControl('Close this thread.')).toEqual({ kind: 'close' })
     expect(parseControl('/close docs pass')).toEqual({ kind: 'close', name: 'docs pass' })
     expect(parseControl('please close this thread when you are done')).toBeNull()
+    expect(parseControl('/rename fix to closed-fix')).toEqual({ kind: 'rename', arg: 'fix to closed-fix' })
   })
 
   test('names match loosely, exact names win', () => {
@@ -246,7 +251,7 @@ describe('closing from the CLI', () => {
     expect(await c.run('branch', 'close', 'proj')).toBe(1)
     expect(c.lines.at(-1)).toContain('not a branch thread')
     expect(await c.run('branch', 'close', 'banana')).toBe(1)
-    expect(c.lines.at(-1)).toContain('Open branch threads: proj--docs-pass, proj--fix')
+    expect(c.lines.at(-1)).toContain('Threads: proj--docs-pass, proj--fix')
   })
 })
 
@@ -299,5 +304,142 @@ describe('the worktree on close (real git)', () => {
   test('the main checkout is not a worktree to close', async () => {
     const { main } = await repo()
     expect(await createRunner('claude').closeWorktree(main, true)).toBeNull()
+  })
+})
+
+describe('renaming threads', () => {
+  test('owner /rename in a thread renames it on Discord and stores the name', async () => {
+    const t = setup()
+    await t.bridge.handleMessage(msg({ content: '/rename  closed-fix ' }))
+    await t.bridge.idle()
+    expect(t.renames).toEqual([{ threadId: 'T1', name: 'closed-fix', closed: false }])
+    expect(reg.get('proj--fix')!.threadName).toBe('closed-fix')
+    expect(t.posted.map((p) => p.text)).toEqual(['Renamed this thread to closed-fix.'])
+    expect(t.calls).toEqual([])
+    expect(reg.get('proj--fix')!.closedAt).toBeUndefined()
+  })
+
+  test('/rename <thread> to <new name> in the channel; matching then finds it by its new name', async () => {
+    const t = setup()
+    await t.bridge.handleMessage(msg({ chatId: 'C1', parentId: null, content: '/rename docs to wrap up notes' }))
+    await t.bridge.idle()
+    expect(t.renames).toEqual([{ threadId: 'T2', name: 'wrap up notes', closed: false }])
+    expect(t.posted.at(-1)).toEqual({ chatId: 'C1', text: 'Renamed the thread to wrap up notes.' })
+    // The new name, the branch name and the record name all find it.
+    await t.bridge.handleMessage(msg({ chatId: 'C1', parentId: null, content: '/rename wrap up to final notes' }))
+    await t.bridge.handleMessage(msg({ chatId: 'C1', parentId: null, content: '/rename docs pass to docs' }))
+    await t.bridge.idle()
+    expect(t.renames.map((r) => r.name)).toEqual(['wrap up notes', 'final notes', 'docs'])
+    await t.bridge.handleMessage(msg({ chatId: 'C1', parentId: null, content: '/close docs' }))
+    await t.bridge.idle()
+    expect(t.closedThreads).toEqual(['T2'])
+  })
+
+  test('a member is refused', async () => {
+    const t = setup()
+    await t.bridge.handleMessage(msg({ authorId: 'M1', authorName: 'Ana', content: '/rename mine now' }))
+    await t.bridge.idle()
+    expect(t.posted.map((p) => p.text)).toEqual([NOT_OWNER])
+    expect(t.renames).toEqual([])
+  })
+
+  test('no match, no "to", and a bad name get usage and the threads', async () => {
+    const t = setup()
+    await t.bridge.handleMessage(msg({ chatId: 'C1', parentId: null, content: '/rename banana to apple' }))
+    await t.bridge.handleMessage(msg({ chatId: 'C1', parentId: null, content: '/rename fix' }))
+    await t.bridge.handleMessage(msg({ content: `/rename ${'x'.repeat(101)}` }))
+    await t.bridge.handleMessage(msg({ content: '/rename' }))
+    await t.bridge.idle()
+    expect(t.posted[0].text).toBe('No thread matches "banana". Open threads: docs pass, fix.')
+    expect(t.posted[1].text).toContain('/rename <thread name> to <new name>')
+    expect(t.posted[2].text).toStartWith('Thread names are 1 to 100 characters.')
+    expect(t.posted[3].text).toStartWith('Thread names are 1 to 100 characters.')
+    expect(t.renames).toEqual([])
+  })
+
+  test('the rename rate limit gets a short "try again" reply and nothing is stored', async () => {
+    const t = setup({ rename: () => ({ ok: false, reason: 'rate-limited', retryAfterMs: 7.5 * 60_000 }) })
+    await t.bridge.handleMessage(msg({ content: '/rename closed-fix' }))
+    await t.bridge.idle()
+    expect(t.posted.map((p) => p.text)).toEqual(['Discord allows two renames per thread every ten minutes. Try again in 8 minutes.'])
+    expect(reg.get('proj--fix')!.threadName).toBeUndefined()
+  })
+
+  test('a missing permission is named', async () => {
+    const t = setup({ rename: () => ({ ok: false, reason: 'permission', permission: 'Manage Threads' }) })
+    await t.bridge.handleMessage(msg({ content: '/rename closed-fix' }))
+    await t.bridge.idle()
+    expect(t.posted[0].text).toBe('Could not rename the thread: the bot needs the Manage Threads permission in this server.')
+  })
+
+  test('a closed thread is renamed as closed, the reply goes to the channel, and nothing is delivered', async () => {
+    const t = setup()
+    await t.bridge.handleMessage(msg({}))
+    await t.bridge.idle()
+    const before = t.posted.length
+    await t.bridge.handleMessage(msg({ id: 'm5', content: '/rename closed-fix' }))
+    await t.bridge.handleMessage(msg({ id: 'm6', content: 'are you there?' }))
+    await t.bridge.handleMessage(msg({ id: 'm7', authorId: 'M1', authorName: 'Ana', content: '/rename hijack' }))
+    home.append(TSID, [entry.prompt('typed later'), entry.reply('late reply')])
+    await t.bridge.poll()
+    await t.bridge.idle()
+    expect(t.renames).toEqual([{ threadId: 'T1', name: 'closed-fix', closed: true }])
+    expect(t.posted.slice(before)).toEqual([{ chatId: 'C1', text: 'Renamed the closed thread to closed-fix.' }])
+    expect(t.reactions.get('m6') ?? []).toEqual([])
+    const rec = reg.get('proj--fix')!
+    expect(rec.closedAt).toBeTruthy()
+    expect(rec.threadName).toBe('closed-fix')
+  })
+
+  test('the Discord call unarchives, renames and archives a closed thread again, still locked', async () => {
+    const requests: { method: string; body?: unknown }[] = []
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      requests.push({ method: init.method!, body: init.body ? JSON.parse(init.body as string) : undefined })
+      if (init.method === 'GET') return new Response(JSON.stringify({ id: 'T1', name: 'fix', thread_metadata: { archived: true, locked: true } }))
+      const body = JSON.parse(init.body as string)
+      return new Response(JSON.stringify({ id: 'T1', name: body.name ?? 'fix' }))
+    }) as unknown as typeof fetch
+    const r = await createDiscordApi('t', fetchImpl).renameThread('T1', 'closed-fix', { closed: true })
+    expect(r).toEqual({ ok: true, name: 'closed-fix' })
+    expect(requests).toEqual([
+      { method: 'GET', body: undefined },
+      { method: 'PATCH', body: { archived: false } },
+      { method: 'PATCH', body: { name: 'closed-fix' } },
+      { method: 'PATCH', body: { archived: true, locked: true } },
+    ])
+  })
+
+  test('a 429 on the rename is reported at once, and the thread is archived again', async () => {
+    const requests: unknown[] = []
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      const body = init.body ? JSON.parse(init.body as string) : undefined
+      requests.push(body)
+      if (init.method === 'GET') return new Response(JSON.stringify({ thread_metadata: { archived: true, locked: true } }))
+      if (body?.name) return new Response(JSON.stringify({ message: 'You are being rate limited.', retry_after: 300.5 }), { status: 429 })
+      return new Response(JSON.stringify({}))
+    }) as unknown as typeof fetch
+    const r = await createDiscordApi('t', fetchImpl).renameThread('T1', 'closed-fix', { closed: true })
+    expect(r).toEqual({ ok: false, reason: 'rate-limited', retryAfterMs: 300_500 })
+    expect(requests.filter((b) => (b as { name?: string })?.name)).toHaveLength(1)
+    expect(requests.at(-1)).toEqual({ archived: true, locked: true })
+  })
+
+  test('from the CLI: by name, and inside a branch session with only the new name', async () => {
+    writeFileSync(join(homeDir, '.env'), 'DISCORD_BOT_TOKEN=TEST\n', { mode: 0o600 })
+    const lines: string[] = []
+    const { api, calls } = fakeApi([], false, (_id, name) => ({ ok: true, name }))
+    const deps = (env: Record<string, string>): CliDeps => ({ home: homeDir, claudeHome: home.root, env, out: (l) => lines.push(l), makeApi: () => api, runner: fakeRunner().runner, isAlive: () => true })
+    expect(await runCli(['branch', 'rename', 'docs', 'closed-docs'], deps({}))).toBe(0)
+    expect(reg.get('proj--docs-pass')!.threadName).toBe('closed-docs')
+    expect(await runCli(['branch', 'rename', 'closed fix'], deps({ CLAUDE_CODE_SESSION_ID: TSID }))).toBe(0)
+    expect(reg.get('proj--fix')!.threadName).toBe('closed fix')
+    expect(calls.filter((c) => c.fn === 'renameThread').map((c) => c.args)).toEqual([
+      ['T2', 'closed-docs', { closed: false }],
+      ['T1', 'closed fix', { closed: false }],
+    ])
+    // Found again by the name it was given.
+    expect(await runCli(['branch', 'rename', 'closed-docs', 'docs'], deps({}))).toBe(0)
+    expect(await runCli(['branch', 'rename', 'proj', 'x'], deps({}))).toBe(1)
+    expect(lines.at(-1)).toContain('not a thread')
   })
 })

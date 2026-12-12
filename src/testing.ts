@@ -4,7 +4,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import type { ChatPort } from './bridge'
 import { findTranscript } from './transcript'
-import type { DiscordApi, ListedMessage, Member } from './discord-api'
+import type { DiscordApi, ListedMessage, Member, RenameResult } from './discord-api'
 import { compareIds } from './tasks'
 import type { ForkOpts, HeadlessOpts, RestartOpts, Runner, StartOpts, WorktreeState } from './runner'
 import type { LiveSession } from './inbox'
@@ -38,7 +38,7 @@ export function fakeClaudeHome(root: string = tempDir('cd-claude-')) {
 export type Posted = { chatId: string; text: string }
 
 /** In-memory Discord: posted messages, edits, deletions and the bot's reactions per message. */
-export function fakeChat(names: Record<string, string> = {}, opts: { failReactions?: boolean } = {}) {
+export function fakeChat(names: Record<string, string> = {}, opts: { failReactions?: boolean; rename?: (threadId: string, name: string, o: { closed: boolean }) => RenameResult } = {}) {
   const posted: Posted[] = []
   /** Every message the bot posted, by id, with its latest text; deleted ones are marked. */
   const messages = new Map<string, Posted & { deleted?: boolean; edits: number }>()
@@ -48,6 +48,8 @@ export function fakeChat(names: Record<string, string> = {}, opts: { failReactio
   const reactions = new Map<string, string[]>()
   /** Threads archived and locked, in order. */
   const closedThreads: string[] = []
+  /** Thread renames asked for, in order. */
+  const renames: { threadId: string; name: string; closed: boolean }[] = []
   let n = 0
   const chat: ChatPort = {
     async send(chatId, text) {
@@ -88,8 +90,14 @@ export function fakeChat(names: Record<string, string> = {}, opts: { failReactio
       closedThreads.push(threadId)
       return { locked: true }
     },
+    async renameThread(threadId, name, o) {
+      renames.push({ threadId, name, closed: o.closed })
+      const r = opts.rename?.(threadId, name, o) ?? { ok: true, name }
+      if (r.ok) names[threadId] = r.name
+      return r
+    },
   }
-  return { chat, posted, messages, reactions, reactionLog, closedThreads }
+  return { chat, posted, messages, reactions, reactionLog, closedThreads, renames }
 }
 
 export function fakeRunner(
@@ -137,7 +145,7 @@ export function fakeRunner(
   return { runner, calls }
 }
 
-export function fakeApi(members: Member[] = [], failThreadMembers = false) {
+export function fakeApi(members: Member[] = [], failThreadMembers = false, renameResult?: (threadId: string, name: string) => RenameResult) {
   const calls: { fn: string; args: unknown[] }[] = []
   const rec = (fn: string, args: unknown[]) => calls.push({ fn, args })
   let msg = 0
@@ -234,6 +242,10 @@ export function fakeApi(members: Member[] = [], failThreadMembers = false) {
     },
     async getUserName() {
       return 'Alara'
+    },
+    async renameThread(threadId, name, opts) {
+      rec('renameThread', [threadId, name, opts])
+      return renameResult?.(threadId, name) ?? { ok: true, name }
     },
   }
   /** Put a message in a channel's history, as if someone posted it. */
