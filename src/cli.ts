@@ -1,4 +1,4 @@
-import { join, resolve } from 'path'
+import { basename, join, resolve } from 'path'
 import { createGitHub, type GitHub } from './github'
 import { openTasks } from './tasks'
 import { checkPrUrl } from './task-engine'
@@ -28,6 +28,9 @@ import { branchSlug, CLOSE_TIMEOUT_MS, matchThreads, openThreads, renameFailure 
 import { run, type Runner } from './runner'
 import { readTail, transcriptInfo } from './transcript'
 import { LABEL, logPath, plistPath, plistText } from './launchd'
+import { backPrompt, backToLocal, checkerApiOf, checkerConfig, cloudTarget, configInSync, memoryKv, moveToCloud, ROUTINE_TOKEN_FILE, ROUTINE_URL_FILE } from './cloud'
+import { buildPayload, fireRoutine, newRunId, takeSource } from './cloud-core'
+import { createActions } from '../checker/src/tick'
 
 export type CliDeps = {
   home: string
@@ -50,6 +53,10 @@ export type CliDeps = {
   github?: GitHub
   /** Runs the bridge in the foreground; only the real CLI provides it. */
   runBridge?: (token: string) => Promise<void>
+  /** fetch for firing the cloud routine. */
+  fetch?: typeof fetch
+  /** Where `cloud checker-config` writes; defaults to checker/config.json in this repository. */
+  checkerConfigPath?: string
 }
 
 class CliError extends Error {}
@@ -78,6 +85,13 @@ const USAGE = `usage: claude-discord <command>
   project add <alias> <path> | project list | project remove <alias>
   ask "<question>"                          (inside a task session) ask the owner in the task's thread
   task pr <url> | task list | task retry <message id>
+  cloud status                              routine files, cloud repositories, checker configuration
+  cloud repo add|remove|list [<owner/name>] repositories attached to the discord-tasks routine
+  cloud checker-config [--out path]         write the cloud checker's configuration
+  cloud fire --message <id> [--channel <id>] [--dry-run]
+                                            run an #ideas or #feedback message in the cloud by hand
+  cloud move --branch <b> --summary "<hand-off>"   (inside a session) move its chat to the cloud
+  cloud local                               (inside a session) bring its chat back from the cloud
   bridge                                    run the bridge in the foreground
   bridge install | bridge uninstall         run it at login with launchd
 
@@ -85,7 +99,7 @@ const USAGE = `usage: claude-discord <command>
 
 type Parsed = { positional: string[]; flags: Map<string, string[]> }
 
-const BOOL_FLAGS = new Set(['outside-project'])
+const BOOL_FLAGS = new Set(['outside-project', 'dry-run'])
 
 function parseArgs(argv: string[]): Parsed {
   const positional: string[] = []
@@ -188,6 +202,8 @@ async function dispatch(argv: string[], deps: CliDeps): Promise<void> {
       return set(p, sub, rest[0], deps, reg)
     case 'list':
       return list(deps, reg)
+    case 'cloud':
+      return cloud(p, sub, rest, deps, reg)
     case 'bridge':
       if (sub === 'install') return bridgeInstall(deps)
       if (sub === 'uninstall') return bridgeUninstall(deps)
@@ -711,6 +727,150 @@ async function list(deps: CliDeps, reg: Registry): Promise<void> {
     ])
   }
   table(deps, rows)
+}
+
+const REPO_RE = /^[\w.-]+\/[\w.-]+$/
+
+function defaultCheckerConfigPath(deps: CliDeps): string {
+  return deps.checkerConfigPath ?? resolve(import.meta.dir, '..', 'checker', 'config.json')
+}
+
+async function cloud(p: Parsed, sub: string | undefined, rest: string[], deps: CliDeps, reg: Registry): Promise<void> {
+  const github = deps.github ?? createGitHub(run)
+  const fire = (target: { url: string; token: string }, text: string) => fireRoutine(deps.fetch ?? fetch, target, text)
+  switch (sub) {
+    case 'status': {
+      const config = needConfig(reg)
+      for (const [name, label] of [
+        [ROUTINE_URL_FILE, 'Routine URL file'],
+        [ROUTINE_TOKEN_FILE, 'Routine token file'],
+      ]) {
+        const path = join(deps.home, name)
+        if (!existsSync(path)) deps.out(`${label}: missing (${path})`)
+        else {
+          const mode = statSync(path).mode & 0o777
+          deps.out(`${label}: present${mode & 0o077 ? `, but readable by others (chmod 600 ${path})` : ''}`)
+        }
+      }
+      const repos = config.cloud?.repos ?? []
+      deps.out(`Cloud repositories: ${repos.length ? repos.join(', ') : 'none (add one with claude-discord cloud repo add <owner/name>)'}`)
+      const path = defaultCheckerConfigPath(deps)
+      try {
+        const bot = await deps.makeApi(token(deps)).getBotUser()
+        const want = await checkerConfig({ registry: reg, github, botId: bot.id })
+        deps.out(
+          configInSync(path, want)
+            ? `Checker configuration: ${path} is up to date. Upload it again only if you have not since writing it.`
+            : `Checker configuration: ${existsSync(path) ? `${path} is out of date` : 'not written'}; run claude-discord cloud checker-config, then upload it (see docs/cloud.md).`,
+        )
+      } catch (err) {
+        deps.out(`Checker configuration: could not check (${err instanceof Error ? err.message : err})`)
+      }
+      return
+    }
+    case 'repo': {
+      const config = needConfig(reg)
+      const [action, repo] = rest
+      const repos = [...(config.cloud?.repos ?? [])]
+      if (action === 'list' || !action) {
+        if (!repos.length) return void deps.out('No repositories are attached to the cloud task.')
+        for (const r of repos) deps.out(r)
+        return
+      }
+      if (!repo || !REPO_RE.test(repo)) fail(`usage: claude-discord cloud repo ${action} <owner/name>`)
+      const has = repos.findIndex((r) => r.toLowerCase() === repo!.toLowerCase())
+      if (action === 'add') {
+        if (has >= 0) return void deps.out(`${repo} is already on the list.`)
+        reg.writeConfig({ ...config, cloud: { repos: [...repos, repo!] } })
+        return void deps.out(`Added ${repo}. It must also be attached to the discord-tasks routine on claude.ai. Run claude-discord cloud checker-config and upload the result so the checker knows.`)
+      }
+      if (action === 'remove') {
+        if (has < 0) fail(`${repo} is not on the list`)
+        repos.splice(has, 1)
+        reg.writeConfig({ ...config, cloud: { repos } })
+        return void deps.out(`Removed ${repo}. Run claude-discord cloud checker-config and upload the result so the checker knows.`)
+      }
+      return fail('usage: claude-discord cloud repo add|remove|list [<owner/name>]')
+    }
+    case 'checker-config': {
+      needConfig(reg)
+      const bot = await deps.makeApi(token(deps)).getBotUser()
+      const cc = await checkerConfig({ registry: reg, github, botId: bot.id })
+      const path = flag(p, 'out') ?? defaultCheckerConfigPath(deps)
+      writeFileSync(path, JSON.stringify(cc, null, 2) + '\n', { mode: 0o600 })
+      deps.out(`Wrote ${path}: ${cc.projects.length} project(s), ${cc.cloudRepos.length} cloud repositor${cc.cloudRepos.length === 1 ? 'y' : 'ies'}. Upload it with: cd ${resolve(path, '..')} && bunx wrangler secret put CHECKER_CONFIG < ${basename(path)}`)
+      return
+    }
+    case 'fire': {
+      const config = needConfig(reg)
+      const messageId = flag(p, 'message') ?? rest[0]
+      const channelId = flag(p, 'channel') ?? config.ideas?.channelId
+      if (!messageId || !channelId) fail('usage: claude-discord cloud fire --message <id> [--channel <#ideas or #feedback channel id>] [--dry-run]')
+      const feed = config.feedback?.find((f) => f.channelId === channelId)
+      if (!feed && channelId !== config.ideas?.channelId) fail(`${channelId} is neither #ideas nor a #feedback channel`)
+      const api = deps.makeApi(token(deps))
+      const bot = await api.getBotUser()
+      const cc = await checkerConfig({ registry: reg, github, botId: bot.id })
+      const m = await api.getMessage(channelId!, messageId!)
+      const from = feed ? 'feedback' : 'idea'
+      const t = takeSource(m, { from, config: cc, feedbackProject: feed?.project })
+      if (t.kind === 'skip') fail('the cloud already took this message, or the bot already replied about it')
+      if (t.kind === 'refuse') fail(t.text)
+      if (t.kind !== 'fire') return
+      if (flag(p, 'dry-run') === 'true') {
+        deps.out(
+          buildPayload({
+            runId: newRunId(),
+            kind: 'task',
+            repo: t.repo,
+            guildId: cc.guildId,
+            chatId: '<thread id>',
+            onMarkerId: '<marker id>',
+            ownerId: cc.ownerId,
+            memberIds: t.project.members,
+            botId: cc.botId,
+            source: { channelId: channelId!, messageId: messageId! },
+            task: { text: t.text, authorName: m.authorName, authorId: m.authorId, from, ...(t.model ? { model: t.model } : {}) },
+          }),
+        )
+        return
+      }
+      const target = cloudTarget(deps.home)
+      if ('missing' in target) fail(`cloud runs are not set up: missing ${target.missing.join(' and ')}`)
+      const ready = target as { target: { url: string; token: string } }
+      const lines: string[] = []
+      const actions = await createActions(
+        { api: checkerApiOf(api), kv: memoryKv(), config: cc, fire: (text) => fire(ready.target, text), now: (deps.now?.() ?? new Date()).getTime(), log: (l) => lines.push(l) },
+        1,
+      )
+      await actions.takeForCloud(m, channelId!, from, feed?.project)
+      for (const l of lines) deps.out(l)
+      return
+    }
+    case 'move': {
+      const branch = flag(p, 'branch')
+      const summary = flag(p, 'summary')
+      if (!branch || !summary?.trim()) fail('usage: claude-discord cloud move --branch <pushed branch> --summary "<hand-off>"')
+      const rec = recordFor(p, deps, reg)
+      const api = deps.makeApi(token(deps))
+      const bot = await api.getBotUser()
+      const r = await moveToCloud({ registry: reg, api, github, home: deps.home, fire, botId: bot.id, tasks: openTasks(deps.home) }, rec, { branch: branch!, summary: summary! })
+      if (!r.ok) fail(r.error)
+      if (r.ok) deps.out(`Moved to the cloud: run ${r.runId} started (${r.sessionUrl}). Discord messages in this chat now go to cloud runs until the owner sends /local. End your turn now.`)
+      return
+    }
+    case 'local': {
+      const rec = recordFor(p, deps, reg)
+      if (!rec.cloud) fail(`${rec.name} is not in the cloud`)
+      const config = needConfig(reg)
+      const api = deps.makeApi(token(deps))
+      const bot = await api.getBotUser()
+      const back = await backToLocal({ registry: reg, api, botId: bot.id }, rec, config.ownerId)
+      deps.out(backPrompt(back).replace(/^\[claude-discord\] /, ''))
+      return
+    }
+  }
+  fail('usage: claude-discord cloud status|repo|checker-config|fire|move|local')
 }
 
 function launchctl(args: string[]): { code: number; text: string } {

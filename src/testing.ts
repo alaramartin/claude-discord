@@ -198,6 +198,24 @@ export function fakeApi(members: Member[] = [], failThreadMembers = false, renam
     async reactionUsers(_channelId, messageId, emoji) {
       return reactors.get(`${messageId} ${emoji}`) ?? []
     },
+    async react(channelId, messageId, emoji) {
+      rec('react', [channelId, messageId, emoji])
+      react(channelId, messageId, emoji, ['BOT'])
+    },
+    async unreact(channelId, messageId, emoji) {
+      rec('unreact', [channelId, messageId, emoji])
+      reactors.set(`${messageId} ${emoji}`, (reactors.get(`${messageId} ${emoji}`) ?? []).filter((u) => u !== 'BOT'))
+      const m = history.get(channelId)?.find((x) => x.id === messageId)
+      if (m) {
+        const left = reactors.get(`${messageId} ${emoji}`) ?? []
+        m.reactions = m.reactions.flatMap((r) => (r.emoji !== emoji ? [r] : left.length ? [{ emoji, me: false }] : []))
+      }
+    },
+    async editMessage(channelId, messageId, text) {
+      rec('editMessage', [channelId, messageId, text])
+      const m = history.get(channelId)?.find((x) => x.id === messageId)
+      if (m) m.content = text
+    },
     async addMember(...a) {
       rec('addMember', a)
     },
@@ -254,7 +272,10 @@ export function fakeApi(members: Member[] = [], failThreadMembers = false, renam
   const react = (channelId: string, messageId: string, emoji: string, userIds: string[]) => {
     reactors.set(`${messageId} ${emoji}`, [...(reactors.get(`${messageId} ${emoji}`) ?? []), ...userIds])
     const m = history.get(channelId)?.find((x) => x.id === messageId)
-    if (m && !m.reactions.some((r) => r.emoji === emoji)) m.reactions.push({ emoji, me: userIds.includes('BOT') })
+    if (m) {
+      const all = reactors.get(`${messageId} ${emoji}`) ?? []
+      m.reactions = [...m.reactions.filter((r) => r.emoji !== emoji), { emoji, me: all.includes('BOT') }]
+    }
   }
   return { api, calls, post, react, history, threads }
 }

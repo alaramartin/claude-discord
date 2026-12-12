@@ -15,10 +15,12 @@ import { isNote, isThumbsUp, parseIdea, stripNoteMarkers } from './ideas'
 import { expandHome, findCandidates, matchProject, parseProjectAnswer, type Candidate } from './projects'
 import { slugify, uniqueName, type Config, type Registry, type SessionRecord } from './registry'
 import type { Runner } from './runner'
+import { parsePrMarker } from './cloud-core'
 import {
   backoffMs,
   feedbackDecision,
   ideaDecision,
+  isCloudEmoji,
   MAX_ATTEMPTS,
   nextToStart,
   reactionDiff,
@@ -54,6 +56,8 @@ export type TaskEngineDeps = {
   mergeEveryMs?: number
   /** Start of task session names. Default "task-". */
   namePrefix?: string
+  /** How long to wait before reading a source message again when the cloud checker claimed it in the same moment. */
+  claimWaitMs?: number
 }
 
 export const DEFAULT_TASK_MODEL = 'sonnet'
@@ -221,10 +225,22 @@ export function createTaskEngine(deps: TaskEngineDeps) {
     return true
   }
 
-  /** A reaction added anywhere: only the owner's 👍 in a feedback channel, or on a noted idea, matters. */
+  /**
+   * A reaction added anywhere: only the owner's 👍 in a feedback channel or on a noted idea, and the
+   * owner's ☁️ on an idea that has not started, matter.
+   */
   async function onReaction(r: { channelId: string; messageId: string; emoji: string; userId: string }): Promise<void> {
     const c = config()
-    if (!c || r.userId !== c.ownerId || !isThumbsUp(r.emoji)) return
+    if (!c || r.userId !== c.ownerId) return
+    if (isCloudEmoji(r.emoji)) {
+      const t = tasks.get(r.messageId)
+      if (t && t.source.kind === 'idea' && ['queued', 'noted', 'question'].includes(t.state) && !starting.has(t.id)) {
+        tasks.update(t.id, (x) => ((x.state = 'cloud'), (x.question = undefined)))
+        log(`task ${t.id}: the owner sent it to the cloud`)
+      }
+      return
+    }
+    if (!isThumbsUp(r.emoji)) return
     if (c.feedback?.some((f) => f.channelId === r.channelId)) return approveFeedback(r.channelId, r.messageId)
     const t = tasks.get(r.messageId)
     if (t?.state === 'noted') promoteNote(t)
@@ -353,9 +369,48 @@ export function createTaskEngine(deps: TaskEngineDeps) {
     ].join('\n\n')
   }
 
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+  /**
+   * Before a task first starts: an owner ☁️ on an idea hands it to the cloud. Otherwise the bridge
+   * shows 🟦 first and then reads the message; when the cloud checker's ☁️ is there too (both acted in
+   * the same moment), the checker backs off within seconds, so a ☁️ still there after a short wait
+   * means the cloud has it. The checker does the same in the other order.
+   */
+  async function claimForBridge(t: Task, c: Config): Promise<boolean> {
+    if (t.threadId) return true
+    const read = () => api.getMessage(t.source.channelId, t.source.messageId).catch(() => null)
+    let m = await read()
+    if (!m) return true
+    const toCloud = () => {
+      tasks.update(t.id, (x) => (x.state = 'cloud'))
+      log(`task ${t.id}: the cloud has it`)
+      return false
+    }
+    if (t.source.kind === 'idea' && m.reactions.some((r) => isCloudEmoji(r.emoji) && !r.me)) {
+      const users = await api.reactionUsers(t.source.channelId, t.source.messageId, m.reactions.find((r) => isCloudEmoji(r.emoji))!.emoji).catch(() => [] as string[])
+      if (users.includes(c.ownerId)) return toCloud()
+    }
+    const cloudMark = (x: typeof m) => !!x && x.reactions.some((r) => r.me && isCloudEmoji(r.emoji))
+    if (cloudMark(m)) return toCloud()
+    try {
+      await chat.react(t.source.channelId, t.source.messageId, '🟦')
+      tasks.update(t.id, (x) => (x.shown = [...new Set([...x.shown, '🟦'])]))
+    } catch (err) {
+      fail(`task ${t.id}: reaction 🟦`)(err)
+    }
+    m = await read()
+    if (cloudMark(m)) {
+      await sleep(deps.claimWaitMs ?? 5000)
+      if (cloudMark(await read())) return toCloud()
+    }
+    return true
+  }
+
   async function start(t: Task): Promise<void> {
     const c = config()
     if (!c || !t.project) return
+    if (!(await claimForBridge(t, c))) return
     const path = expandHome(t.project)
 
     if (t.mode === 'pr' && !(await github.remote(path))) {
@@ -570,9 +625,57 @@ export function createTaskEngine(deps: TaskEngineDeps) {
     }
   }
 
+  /**
+   * Pull requests cloud runs opened, found by the marker line in their body, become tasks the bridge
+   * follows: their source message gets the same 🇵 🇷, ✅ and 🚫 as a local task's.
+   */
+  async function checkCloudPrs(c: Config): Promise<void> {
+    for (const repo of c.cloud?.repos ?? []) {
+      let prs
+      try {
+        prs = await github.listPrs(repo)
+      } catch (err) {
+        fail(`cloud pull requests of ${repo}`)(err)
+        continue
+      }
+      const seen = new Set<string>()
+      for (const pr of prs) {
+        const mark = parsePrMarker(pr.body)
+        if (!mark || seen.has(mark.messageId)) continue
+        seen.add(mark.messageId)
+        const state = pr.state === 'MERGED' ? 'merged' : pr.state === 'CLOSED' ? 'closed' : 'pr'
+        const t = tasks.get(mark.messageId)
+        if (t && t.state !== 'cloud' && !t.cloud) continue
+        if (t && t.prUrl === pr.url && t.state === state) continue
+        if (t) {
+          tasks.update(t.id, (x) => ((x.prUrl = pr.url), (x.state = state), (x.cloud = true), (x.question = undefined)))
+        } else {
+          const kind = c.ideas?.channelId === mark.channelId ? 'idea' : c.feedback?.some((f) => f.channelId === mark.channelId) ? 'feedback' : 'cloud'
+          tasks.put({
+            id: mark.messageId,
+            source: { kind, channelId: mark.channelId, messageId: mark.messageId, authorId: '', authorName: '' },
+            text: '',
+            model: '',
+            mode: 'pr',
+            state,
+            prUrl: pr.url,
+            cloud: true,
+            attempts: 0,
+            shown: ['🇵', '🇷'],
+            createdAt: new Date(now()).toISOString(),
+            updatedAt: '',
+          })
+        }
+        log(`cloud pull request ${pr.url}: ${state}`)
+      }
+    }
+  }
+
   /** Follow open pull requests to their merge or close. */
   async function checkMerges(): Promise<void> {
-    for (const t of tasks.list().filter((x) => x.state === 'pr' && x.prUrl)) {
+    const c = config()
+    if (c) await checkCloudPrs(c)
+    for (const t of tasks.list().filter((x) => x.state === 'pr' && x.prUrl && !x.cloud)) {
       let pr
       try {
         pr = await github.prState(t.prUrl!)
@@ -663,7 +766,7 @@ export function createTaskEngine(deps: TaskEngineDeps) {
     ticking = true
     try {
       const c = config()
-      if (!c || (!c.ideas && !c.feedback?.length)) return
+      if (!c || (!c.ideas && !c.feedback?.length && !c.cloud?.repos.length)) return
       const t0 = now()
       if (sweepWanted || t0 - lastSweep > (deps.sweepEveryMs ?? 5 * 60_000)) {
         sweepWanted = false
@@ -674,7 +777,8 @@ export function createTaskEngine(deps: TaskEngineDeps) {
         lastMergeCheck = t0
         await checkMerges().catch(fail('merge check'))
       }
-      for (const t of tasks.list()) await reconcile(t, c)
+      // A task being started shows 🟦 before its state says so; it is brought in step once started.
+      for (const t of tasks.list()) if (!starting.has(t.id)) await reconcile(t, c)
       // Starting a session takes a while; it runs beside the tick so reactions and merges keep moving.
       const all = tasks.list()
       const slots = Math.max(0, (c.taskConcurrency ?? 1) - starting.size)

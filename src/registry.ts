@@ -36,6 +36,22 @@ export type SessionRecord = {
   closedAt?: string
   /** Thread only: the thread's Discord name, set when it is renamed. */
   threadName?: string
+  /** Set while the chat runs in the cloud: nothing from it is delivered to the local session. */
+  cloud?: CloudMode
+}
+
+export type CloudMode = {
+  /** moving: the local session was asked to push and hand over. cloud: cloud runs handle the chat. */
+  state: 'moving' | 'cloud'
+  since: string
+  /** Who turned it on: the bridge, or the cloud checker while the Mac was away. */
+  via: 'bridge' | 'checker'
+  repo?: string
+  branch?: string
+  /** The owner's /cloud message. */
+  commandId?: string
+  /** The bot's "Cloud mode on" marker. */
+  markerId?: string
 }
 
 export type Config = {
@@ -66,6 +82,8 @@ export type Config = {
   sweepDays?: number
   /** Messages missed while the bridge was not connected and older than this are asked about first. Default 5. */
   catchUpAskAfterMinutes?: number
+  /** Cloud runs: the repositories attached to the discord-tasks routine, owner/name. */
+  cloud?: { repos: string[] }
 }
 
 /**

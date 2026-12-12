@@ -16,6 +16,9 @@ export type ControlCommand =
   | { kind: 'close'; name?: string }
   /** Everything after /rename; what it means depends on where it was sent. */
   | { kind: 'rename'; arg: string }
+  /** Move the chat's work to a cloud run, or bring it back. */
+  | { kind: 'cloud' }
+  | { kind: 'local' }
 
 const MODE_WORDS: Record<string, PermissionMode> = {
   auto: 'auto',
@@ -46,7 +49,7 @@ export function parseControl(content: string): ControlCommand | null {
   if (RECONNECT_RE.test(text)) return { kind: 'reconnect' }
   if (CLOSE_RE.test(text)) return { kind: 'close' }
 
-  const m = /^[/!](mode|model|effort|status|close|rename)(?:\s+([\s\S]*))?$/i.exec(text)
+  const m = /^[/!](mode|model|effort|status|close|rename|cloud|local)(?:\s+([\s\S]*))?$/i.exec(text)
   if (!m) return null
   const cmd = m[1].toLowerCase()
   const arg = (m[2] ?? '').trim()
@@ -58,6 +61,9 @@ export function parseControl(content: string): ControlCommand | null {
       return arg ? { kind: 'close', name: arg } : { kind: 'close' }
     case 'rename':
       return { kind: 'rename', arg }
+    case 'cloud':
+    case 'local':
+      return arg ? null : { kind: cmd }
     case 'mode': {
       const mode = parseModeWord(arg)
       if (mode === 'bypass') return { kind: 'mode-bypass' }
@@ -185,7 +191,9 @@ export function planControl(
     }
     case 'close':
     case 'rename':
-      // The bridge closes and renames threads itself (see closeCommand and renameCommand).
+    case 'cloud':
+    case 'local':
+      // The bridge handles these itself (closeCommand, renameCommand and the cloud module).
       return {}
     case 'mode-bypass':
       return { reply: BYPASS_REFUSED }

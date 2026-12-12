@@ -199,6 +199,9 @@ async function main() {
     createPrivateRepo: async () => {
       throw new Error('not in the e2e')
     },
+    listPrs: async () => [],
+    branchOnRemote: async () => false,
+    currentBranch: (p) => realGit.currentBranch(p),
   }
   const home = reg.home
   const cliPath = `CLAUDE_DISCORD_HOME=${home} ${join(import.meta.dir, '..', 'bin', 'claude-discord')}`

@@ -56,6 +56,8 @@ export function classifyBacklog(items: BacklogItem[], opts: { now: number; askAf
     if ('drop' in i.route) return 'skip-silent'
     if (firstCut >= 0 && k < firstCut) return 'skip-mark'
     const recent = opts.now - i.ts < opts.askAfterMs
+    // /local is handled whatever its age: it brings a chat back from the cloud.
+    if ('control' in i.route && i.route.control.kind === 'local') return 'pass'
     if ('control' in i.route) return recent ? 'pass' : 'skip-mark'
     return recent ? 'pass' : 'ask'
   })
@@ -134,6 +136,10 @@ export type CatchUpDeps = {
   log: (line: string) => void
   now?: () => number
   sweepEveryMs?: number
+  /** The bot's cloud markers update records; returns true for such a marker. */
+  observe?: (m: ChatMessage) => boolean
+  /** Threads without a record that a cloud run works in. */
+  isCloudThread?: (threadId: string) => Promise<boolean>
 }
 
 type Chat = { chatId: string; parentId: string | null; project: SessionRecord; record?: SessionRecord }
@@ -266,7 +272,12 @@ export function createCatchUp(deps: CatchUpDeps) {
     if (!config) return
     const records = registry.list()
     const active = await api.activeThreads(config.guildId).catch((err) => (fail('listing threads')(err), [] as { id: string; parentId: string }[]))
-    const all = chats(records, active)
+    const all: Chat[] = []
+    for (const c of chats(records, active)) {
+      // A cloud task thread under a linked channel is the cloud's, not the session's.
+      if (!c.record && c.parentId && deps.isCloudThread && (await deps.isCloudThread(c.chatId).catch(() => false))) continue
+      all.push(c)
+    }
     const s = store.load()
     const present = snowflakeAt(now())
     if (!s.initialized) {
@@ -308,6 +319,26 @@ export function createCatchUp(deps: CatchUpDeps) {
       }
       backlog.sort((a, b) => compareIds(a.m.id, b.m.id))
 
+      // The bot's "Cloud mode on" and "off" markers say which chats moved to the cloud meanwhile. In a
+      // chat that is in the cloud now, cloud runs handle what was sent; only the owner's /local is kept.
+      let current = records
+      if (deps.observe) {
+        let changed = false
+        for (const b of backlog) if (b.m.authorIsBot && deps.observe(b.m)) changed = true
+        if (changed) current = registry.list()
+      }
+      const cloudNow = (chatId: string) => current.find((r) => (r.kind === 'thread' ? r.threadId === chatId : r.channelId === chatId && r.kind === 'project'))?.cloud
+      for (let k = backlog.length - 1; k >= 0; k--) {
+        const m = backlog[k].m
+        if (!cloudNow(m.chatId)) continue
+        const isLocal = m.authorId === config.ownerId && /^[/!]local\s*$/i.test(m.content.trim())
+        if (!isLocal) {
+          handled.add(m.id)
+          advance(s, m.chatId, m.id)
+          backlog.splice(k, 1)
+        }
+      }
+
       // Answers to questions asked before are answers, not new work.
       const fresh: typeof backlog = []
       for (const b of backlog) {
@@ -318,7 +349,7 @@ export function createCatchUp(deps: CatchUpDeps) {
         fresh.push(b)
       }
       const actions = classifyBacklog(
-        fresh.map((b) => ({ id: b.m.id, ts: b.ts, authorId: b.m.authorId, route: route({ channelId: b.m.chatId, parentId: b.m.parentId, authorId: b.m.authorId, authorIsBot: b.m.authorIsBot, isSystem: b.m.isSystem, content: b.m.content }, records, config) })),
+        fresh.map((b) => ({ id: b.m.id, ts: b.ts, authorId: b.m.authorId, route: route({ channelId: b.m.chatId, parentId: b.m.parentId, authorId: b.m.authorId, authorIsBot: b.m.authorIsBot, isSystem: b.m.isSystem, content: b.m.content }, current, config) })),
         { now: now(), askAfterMs },
       )
       const asked: Waiting[] = []

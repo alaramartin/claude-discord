@@ -9,6 +9,7 @@ import { createGitHub } from './github'
 import { openTasks } from './tasks'
 import { createTaskEngine, type TaskEngine } from './task-engine'
 import { claudeHome } from './transcript'
+import { createCloudBridge, type CloudBridge } from './cloud'
 
 const log = (line: string) => process.stdout.write(`${new Date().toISOString()} ${line}\n`)
 
@@ -36,6 +37,13 @@ async function runBridge(token: string): Promise<void> {
   const runner = createRunner('claude', { claudeHome: claudeHome(), log })
   let engine: TaskEngine | null = null
   const tasks = openTasks(homeDir())
+  let botId: string | null = null
+  void restApi
+    .getBotUser()
+    .then((u) => (botId = u.id))
+    .catch((err) => log(`bot user: ${err}`))
+  let cloud: CloudBridge | null = null
+  const github = createGitHub(run)
   const bridge = createBridge({
     registry,
     claudeHome: claudeHome(),
@@ -44,6 +52,21 @@ async function runBridge(token: string): Promise<void> {
     log,
     onTurnEnd: (s) => engine?.onTurnEnd(s),
     isTask: (name) => tasks.list().some((t) => t.record === name),
+    cloud: {
+      command: (msg, kind, rec, ownerId) => cloud!.command(msg, kind, rec, ownerId),
+      isCloudThread: (id) => cloud!.isCloudThread(id),
+    },
+  })
+  cloud = createCloudBridge({
+    registry,
+    api: restApi,
+    chat: loggedChat(chat, log, () => 'cloud'),
+    github,
+    tasks,
+    home: homeDir(),
+    tell: (name, text) => bridge.tell(name, text),
+    botId: () => botId,
+    log,
   })
   engine = createTaskEngine({
     registry,
@@ -51,16 +74,25 @@ async function runBridge(token: string): Promise<void> {
     api: createDiscordApi(token),
     chat: loggedChat(chat, log, () => 'task'),
     runner,
-    github: createGitHub(run),
+    github,
     bridge,
     log,
   })
-  /** #ideas, #feedback and task questions first; everything else is routed to sessions. */
+  /** The bot's cloud markers, then #ideas, #feedback and task questions; everything else is routed to sessions. */
   const handle = async (m: ChatMessage) => {
+    if (cloud!.observe(m)) return
     if (await engine!.onMessage(m)) return
     await bridge.handleMessage(m)
   }
-  const catchUp = createCatchUp({ registry, api: createDiscordApi(token), chat: loggedChat(chat, log, () => 'catch-up'), deliver: handle, log })
+  const catchUp = createCatchUp({
+    registry,
+    api: createDiscordApi(token),
+    chat: loggedChat(chat, log, () => 'catch-up'),
+    deliver: handle,
+    log,
+    observe: (m) => cloud!.observe(m),
+    isCloudThread: (id) => cloud!.isCloudThread(id),
+  })
   const discord = createDiscordPort(
     (m) => {
       void (async () => {

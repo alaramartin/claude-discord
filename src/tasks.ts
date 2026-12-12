@@ -18,6 +18,7 @@ export type TaskState =
   | 'done'
   | 'failed'
   | 'skipped'
+  | 'cloud' // taken by a cloud run; the bridge leaves it alone
 
 export type Question = {
   /** project: which folder; repo: no GitHub repository; trust: folder not trusted; session: asked by the task's session. */
@@ -34,7 +35,7 @@ export type Question = {
 export type Task = {
   /** The source message id. */
   id: string
-  source: { kind: 'feedback' | 'idea'; channelId: string; messageId: string; authorId: string; authorName: string }
+  source: { kind: 'feedback' | 'idea' | 'cloud'; channelId: string; messageId: string; authorId: string; authorName: string }
   /** What to do (for ideas, without the tag and model). */
   text: string
   /** Tag as written in #ideas. */
@@ -66,6 +67,8 @@ export type Task = {
   /** The bot's status reactions currently on the source message. */
   shown: string[]
   failure?: string
+  /** A cloud run made the pull request; the bridge only follows it to its merge. */
+  cloud?: boolean
   createdAt: string
   updatedAt: string
 }
@@ -93,6 +96,8 @@ export function reactionsFor(state: TaskState): string[] {
       return ['🟥']
     case 'skipped':
       return ['🚫']
+    case 'cloud':
+      return []
   }
 }
 
@@ -104,6 +109,9 @@ export function reactionDiff(shown: string[], state: TaskState): { add: string[]
 
 /** Bot reactions that mean a message was already picked up, so a lost task file must not restart it. */
 export const HANDLED_MARKS = ['🟦', '🇵', '✅', '❓', '🟥', '🚫'] as const
+
+/** ☁️ with or without the variation selector. */
+export const isCloudEmoji = (emoji: string) => emoji.replace(/\uFE0F/g, '') === '☁'
 
 export type SweptMessage = {
   id: string
@@ -125,16 +133,21 @@ export type SweepDecision = 'start' | 'check-thumbs' | 'skip'
 export function feedbackDecision(m: SweptMessage, hasTask: boolean): SweepDecision {
   if (hasTask || m.authorIsBot) return 'skip'
   if (m.reactions.some((r) => r.me && (HANDLED_MARKS as readonly string[]).includes(r.emoji))) return 'skip'
+  // The cloud took it.
+  if (m.reactions.some((r) => r.me && isCloudEmoji(r.emoji))) return 'skip'
   return m.reactions.some((r) => isThumbsUp(r.emoji)) ? 'check-thumbs' : 'skip'
 }
 
 /**
  * For #ideas: every owner message that is not a reply becomes a task (or a note). A message the bot
- * already marked is left alone, except a note the owner gave a 👍, whose 👍 users are checked.
+ * already marked, or one with a ☁️, is left alone, except a note the owner gave a 👍, whose 👍 users
+ * are checked.
  */
 export function ideaDecision(m: SweptMessage, hasTask: boolean, ownerId: string): SweepDecision {
   if (hasTask || m.authorIsBot || m.authorId !== ownerId || m.replyTo) return 'skip'
   if (m.reactions.some((r) => r.me && (HANDLED_MARKS as readonly string[]).includes(r.emoji))) return 'skip'
+  // The cloud took it, or the owner asked for the cloud with ☁️.
+  if (m.reactions.some((r) => isCloudEmoji(r.emoji))) return 'skip'
   if (m.reactions.some((r) => r.me && r.emoji === '📝')) return m.reactions.some((r) => isThumbsUp(r.emoji)) ? 'check-thumbs' : 'skip'
   return 'start'
 }

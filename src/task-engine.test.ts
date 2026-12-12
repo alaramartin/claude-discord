@@ -1,3 +1,4 @@
+import type { DiscordApi } from './discord-api'
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { join } from 'path'
 import { createTaskEngine, projectChannelName } from './task-engine'
@@ -27,9 +28,11 @@ beforeEach(() => {
   store = openTasks(home)
 })
 
-function setup(opts: { remotes?: Record<string, boolean>; pr?: Record<string, PrState['state']>; start?: (o: any) => any; live?: boolean; config?: Partial<Config> } = {}) {
+function setup(opts: { cloudPrs?: Record<string, { url: string; state: PrState['state']; body: string }[]>; claimWaitMs?: number; apiWrap?: (api: DiscordApi) => DiscordApi; remotes?: Record<string, boolean>; pr?: Record<string, PrState['state']>; start?: (o: any) => any; live?: boolean; config?: Partial<Config> } = {}) {
   if (opts.config) reg.writeConfig({ ...reg.readConfig()!, ...opts.config })
-  const { api, calls: apiCalls, post, react } = fakeApi()
+  const fake = fakeApi()
+  const { calls: apiCalls, post, react } = fake
+  const api = opts.apiWrap ? opts.apiWrap(fake.api) : fake.api
   const { chat, posted, reactions } = fakeChat()
   const { runner, calls: runs } = fakeRunner({ start: opts.start })
   const told: { name: string; text: string }[] = []
@@ -45,6 +48,15 @@ function setup(opts: { remotes?: Record<string, boolean>; pr?: Record<string, Pr
     },
     async createPrivateRepo(path, name) {
       return { owner: 'me', name }
+    },
+    async listPrs(repo) {
+      return opts.cloudPrs?.[repo] ?? []
+    },
+    async branchOnRemote() {
+      return true
+    },
+    async currentBranch() {
+      return 'main'
     },
   }
   let clock = 1_000_000
@@ -78,6 +90,7 @@ function setup(opts: { remotes?: Record<string, boolean>; pr?: Record<string, Pr
         { path: '/work/cd', via: 'claude-discord' },
       ],
       cli: 'claude-discord',
+      claimWaitMs: opts.claimWaitMs ?? 0,
     })
   const engine = make()
   const msg = (m: Partial<ChatMessage>): ChatMessage => ({
@@ -427,5 +440,103 @@ describe('running a task', () => {
     t.engine.onTurnEnd(task().record!)
     t.engine.onTurnEnd(task().record!)
     expect(task().state).toBe('failed')
+  })
+})
+
+describe('cloud runs', () => {
+  test("the owner's ☁️ on an idea that has not started hands it to the cloud", async () => {
+    const t = setup({ config: { taskConcurrency: 0 } })
+    const a = await t.idea('[mantras] add a footer')
+    await t.engine.onReaction({ channelId: IDEAS, messageId: a, emoji: '☁️', userId: OWNER })
+    expect(store.get(a)!.state).toBe('cloud')
+    reg.writeConfig({ ...reg.readConfig()!, taskConcurrency: 1 })
+    await t.engine.tick()
+    expect(t.runs.filter((r) => r.fn === 'start').length).toBe(0)
+    expect(shown(t, a)).toEqual([])
+  })
+
+  test("someone else's ☁️ does nothing", async () => {
+    const t = setup({ config: { taskConcurrency: 0 } })
+    const a = await t.idea('[mantras] add a footer')
+    await t.engine.onReaction({ channelId: IDEAS, messageId: a, emoji: '☁️', userId: 'ANA' })
+    expect(store.get(a)!.state).toBe('queued')
+  })
+
+  test("the checker's ☁️ already on the message: the bridge does not start it", async () => {
+    const t = setup({ config: { taskConcurrency: 0 } })
+    const a = await t.idea('[mantras] add a footer')
+    t.react(IDEAS, a, '☁️', ['BOT'])
+    reg.writeConfig({ ...reg.readConfig()!, taskConcurrency: 1 })
+    await t.engine.tick()
+    expect(store.get(a)!.state).toBe('cloud')
+    expect(t.runs.filter((r) => r.fn === 'start').length).toBe(0)
+  })
+
+  test('both claim in the same moment: a ☁️ still there after the wait wins; one taken back loses', async () => {
+    for (const keeps of [true, false]) {
+      let reads = 0
+      const t = setup({
+        config: { taskConcurrency: 0 },
+        apiWrap: (api) => ({
+          ...api,
+          async getMessage(ch, id) {
+            const m = await api.getMessage(ch, id)
+            reads++
+            const cloudNow = reads === 2 || (reads === 3 && keeps)
+            return { ...m, reactions: cloudNow ? [...m.reactions, { emoji: '☁️', me: true }] : m.reactions }
+          },
+        }),
+      })
+      const a = await t.idea('[mantras] add a footer')
+      reg.writeConfig({ ...reg.readConfig()!, taskConcurrency: 1 })
+      await t.engine.tick()
+      expect(store.get(a)!.state).toBe(keeps ? 'cloud' : 'working')
+      expect(t.runs.filter((r) => r.fn === 'start').length).toBe(keeps ? 0 : 1)
+      // The bridge showed 🟦 before it looked; it stays only when the bridge kept the task.
+      expect(shown(t, a)).toEqual(keeps ? [] : ['🟦'])
+    }
+  })
+
+  test('sweeps leave messages with a ☁️ alone', async () => {
+    const t = setup()
+    const [a, b] = [id(), id()]
+    t.post(IDEAS, { id: a, authorId: OWNER, authorName: 'Alara', authorIsBot: false, content: '[mantras] one' })
+    t.react(IDEAS, a, '☁️', [OWNER])
+    t.post(FEED, { id: b, authorId: 'ANA', authorName: 'Ana', authorIsBot: false, content: 'two' })
+    t.react(FEED, b, '👍', [OWNER])
+    t.react(FEED, b, '☁️', ['BOT'])
+    await t.engine.tick()
+    expect(store.get(a)).toBeNull()
+    expect(store.get(b)).toBeNull()
+  })
+
+  test('a pull request a cloud run opened is followed to its merge by its marker line', async () => {
+    const a = id()
+    const CH = '700000000000000001'
+    const prs = { 'me/site': [{ url: 'https://github.com/me/site/pull/7', state: 'OPEN' as PrState['state'], body: `Adds a footer.\n\nclaude-discord-task: ${CH}/${a}\n` }] }
+    const t = setup({ cloudPrs: prs, config: { cloud: { repos: ['me/site'] }, ideas: { channelId: CH } } })
+    t.post(CH, { id: a, authorId: OWNER, authorName: 'Alara', authorIsBot: false, content: '[mantras] add a footer' })
+    t.react(CH, a, '☁️', ['BOT'])
+    await t.engine.tick()
+    expect(store.get(a)).toMatchObject({ source: { kind: 'idea' }, state: 'pr', cloud: true, prUrl: 'https://github.com/me/site/pull/7' })
+    prs['me/site'][0].state = 'MERGED'
+    t.advance(11 * 60_000)
+    await t.engine.tick()
+    expect(store.get(a)!.state).toBe('merged')
+    expect(shown(t, a)).toContain('✅')
+    // No session to remove and nothing posted under the idea.
+    expect(t.runs.filter((r) => r.fn === 'remove').length).toBe(0)
+    expect(t.posted.filter((p) => p.text.startsWith('Merged')).length).toBe(0)
+  })
+
+  test("a local task's pull request is not taken over by the cloud follower", async () => {
+    const t = setup({ config: { cloud: { repos: ['me/mantras'] } }, cloudPrs: {} })
+    const a = await t.idea('[mantras] add a footer')
+    await t.engine.tick()
+    store.update(a, (x) => ((x.state = 'pr'), (x.prUrl = 'https://github.com/me/mantras/pull/1')))
+    t.advance(11 * 60_000)
+    await t.engine.tick()
+    expect(store.get(a)).toMatchObject({ state: 'pr', prUrl: 'https://github.com/me/mantras/pull/1' })
+    expect(store.get(a)!.cloud).toBeUndefined()
   })
 })

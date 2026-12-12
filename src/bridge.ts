@@ -93,6 +93,11 @@ export type BridgeDeps = {
   isTask?: (name: string) => boolean
   /** How long a requested close waits for the session to be free before it closes anyway. */
   closeTimeoutMs?: number
+  /** /cloud and /local, and threads that run in the cloud without a record. */
+  cloud?: {
+    command(msg: ChatMessage, kind: 'cloud' | 'local', rec: SessionRecord, ownerId: string): Promise<void>
+    isCloudThread(threadId: string): Promise<boolean>
+  }
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -355,6 +360,11 @@ export function createBridge(deps: BridgeDeps) {
     if (!session) return
     if (cmd.kind === 'close') return closeCommand(msg, cmd.name, session, ownerId)
     if (cmd.kind === 'rename') return renameCommand(msg, cmd.arg, session, ownerId)
+    if (cmd.kind === 'cloud' || cmd.kind === 'local') {
+      if (deps.cloud) return deps.cloud.command(msg, cmd.kind, session, ownerId)
+      await chat.send(msg.chatId, 'Cloud runs are not available in this bridge.')
+      return
+    }
     const proc = live(session)
     const host = hostOf(proc)
     const path = host !== 'none' && cmd.kind === 'status' ? findTranscript(claudeHome, session.claudeSessionId) : null
@@ -564,6 +574,8 @@ export function createBridge(deps: BridgeDeps) {
     const config = registry.readConfig()
     if (!config || msg.guildId !== config.guildId) return
     const records = registry.list()
+    // A thread a cloud run works in, under a linked channel: the cloud handles it.
+    if (msg.parentId && deps.cloud && !records.some((x) => x.threadId === msg.chatId) && (await deps.cloud.isCloudThread(msg.chatId))) return
     const r = route(
       { channelId: msg.chatId, parentId: msg.parentId, authorId: msg.authorId, authorIsBot: msg.authorIsBot, isSystem: msg.isSystem, content: msg.content },
       records,

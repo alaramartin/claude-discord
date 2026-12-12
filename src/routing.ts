@@ -71,6 +71,11 @@ export function route(msg: InboundMessage, records: SessionRecord[], config: Con
   if (!isOwner && !membersOf(target, records).includes(msg.authorId)) return { drop: 'not a member' }
 
   const cmd = parseControl(msg.content)
+  if (target.cloud) {
+    // A chat in the cloud: cloud runs handle messages. Only /local, /cloud and /status reach the bridge.
+    if (cmd && (cmd.kind === 'local' || cmd.kind === 'cloud' || cmd.kind === 'status')) return { control: cmd, session: target.name }
+    return { drop: 'in the cloud' }
+  }
   if (isPaused(target, records)) {
     // While cut off, the only thing heard is the owner asking to reconnect.
     if (cmd?.kind === 'reconnect' && isOwner) return { control: cmd, session: target.name }
