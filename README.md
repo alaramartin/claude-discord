@@ -4,6 +4,8 @@ claude-discord puts your Claude Code sessions in your own Discord server. Each l
 
 It runs on macOS with Bun and the Claude Code CLI.
 
+This is an unofficial tool. Anthropic and Discord did not make it and do not support it. It reaches sessions through parts of Claude Code that are undocumented and can change, so a Claude Code update may break it.
+
 ## What you can do
 
 - Talk to a Claude Code session from Discord, from your phone or anywhere else.
