@@ -62,6 +62,7 @@ export function route(msg: InboundMessage, records: SessionRecord[], config: Con
 
   const target = chatOwner(msg, records)
   if (!target) return { drop: 'no session for this chat' }
+  if (target.closedAt) return { drop: 'closed thread' }
 
   const isOwner = msg.authorId === config.ownerId
   if (!isOwner && !membersOf(target, records).includes(msg.authorId)) return { drop: 'not a member' }

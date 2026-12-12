@@ -254,12 +254,28 @@ export function createActivity(deps: ActivityDeps) {
     return again
   }
 
+  /**
+   * Drop everything shown for a session that is going away: its turn ends without a note, its progress
+   * message is deleted, and the bot's squares come off its messages.
+   */
+  function forget(session: string): void {
+    const turn = turns.get(session)
+    turns.delete(session)
+    if (turn?.progress) {
+      const p = turn.progress
+      track(p.then(async (id) => { if (id) await chat.delete(turn.chatId, id) }).catch(fail(`${session}: progress delete`)))
+    }
+    for (const [msgId, peer] of peers) if (peer.session === session) peers.delete(msgId)
+    for (const m of [...marks.values()]) if (m.session === session) mark(session, { chatId: m.chatId, messageId: m.messageId }, null)
+    persist(session)
+  }
+
   /** Wait for every Discord call started so far. */
   async function flush(): Promise<void> {
     while (ops.size) await Promise.all([...ops])
   }
 
-  return { mark, hold, expectPeer, forgetPeer, peerStarted, beginTurn, endTurn, onEntry, replied, tick, current, settle, flush }
+  return { mark, hold, expectPeer, forgetPeer, peerStarted, beginTurn, endTurn, onEntry, replied, tick, current, settle, forget, flush }
 }
 
 /** Index of the entry that started this message's own turn, or -1. */

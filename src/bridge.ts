@@ -2,11 +2,12 @@ import { existsSync, statSync } from 'fs'
 import { randomUUID } from 'crypto'
 import { createActivity, SQUARE, type MessageRef } from './activity'
 import { turnSignal } from './turns'
-import { findLive, hostOf, inject as injectSocket, type LiveSession } from './inbox'
-import { planControl, type ControlCommand } from './control'
+import { findLive, hostOf, inject as injectSocket, liveSessions, type LiveSession } from './inbox'
+import { NOT_OWNER, planControl, type ControlCommand } from './control'
+import { branchSlug, CLOSE_TIMEOUT_MS, CLOSE_USAGE, closingNote, matchThreads, openThreads, threadList, type ThreadChoice } from './close'
 import { cleanName, neutralise } from './label'
 import { chunk, MAX_CHUNK_LIMIT } from './format'
-import { route, isPaused } from './routing'
+import { route, isPaused, projectRecord } from './routing'
 import { setProjectPaused, type Registry, type SessionRecord } from './registry'
 import type { Runner } from './runner'
 import {
@@ -61,6 +62,8 @@ export type ChatPort = {
   chatName(chatId: string): Promise<string>
   /** Display name of a user. */
   userName(userId: string): Promise<string>
+  /** Archive and lock a thread. Without the Manage Threads permission the thread is only archived (`locked` false). */
+  closeThread(threadId: string): Promise<{ locked: boolean }>
 }
 
 export type BridgeDeps = {
@@ -83,6 +86,10 @@ export type BridgeDeps = {
   deliveryTimeoutMs?: number
   /** Poll interval while waiting for a session to leave the "waiting" state, or for delivery. */
   pollMs?: number
+  /** Whether a record belongs to a task from #ideas or #feedback; those threads are not closed here. */
+  isTask?: (name: string) => boolean
+  /** How long a requested close waits for the session to be free before it closes anyway. */
+  closeTimeoutMs?: number
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -136,6 +143,7 @@ export function loggedChat(chat: ChatPort, log: (line: string) => void, recordOf
     send: (chatId, text) => wrap('post', chatId, () => chat.send(chatId, text), (id) => `message ${id}`),
     edit: (chatId, messageId, text) => wrap('edit', chatId, () => chat.edit(chatId, messageId, text), () => `message ${messageId}`),
     delete: (chatId, messageId) => wrap('delete', chatId, () => chat.delete(chatId, messageId), () => `message ${messageId}`),
+    closeThread: (threadId) => wrap('archive', threadId, () => chat.closeThread(threadId), (r) => (r.locked ? 'locked' : 'not locked')),
   }
 }
 
@@ -270,7 +278,7 @@ export function createBridge(deps: BridgeDeps) {
     let body = text
     for (let attempt = 0; ; attempt++) {
       let rec = registry.get(name)
-      if (!rec || isPaused(rec, registry.list())) {
+      if (!rec || rec.closedAt || isPaused(rec, registry.list())) {
         if (ref) activity.mark(name, ref, null)
         return
       }
@@ -278,7 +286,7 @@ export function createBridge(deps: BridgeDeps) {
       while (!free(rec, proc)) {
         await sleep(pollMs * 5)
         rec = registry.get(name)
-        if (!rec || isPaused(rec, registry.list())) {
+        if (!rec || rec.closedAt || isPaused(rec, registry.list())) {
           if (ref) activity.mark(name, ref, null)
           return
         }
@@ -341,6 +349,7 @@ export function createBridge(deps: BridgeDeps) {
   async function control(msg: ChatMessage, cmd: ControlCommand, name: string, ownerId: string): Promise<void> {
     const session = registry.get(name)
     if (!session) return
+    if (cmd.kind === 'close') return closeCommand(msg, cmd.name, session, ownerId)
     const proc = live(session)
     const host = hostOf(proc)
     const path = host !== 'none' && cmd.kind === 'status' ? findTranscript(claudeHome, session.claudeSessionId) : null
@@ -368,6 +377,115 @@ export function createBridge(deps: BridgeDeps) {
       })
       noteSessionId(registry, name, updated.claudeSessionId, after.sessionId, log)
     }
+  }
+
+  const isTask = deps.isTask ?? (() => false)
+  const closeTimeoutMs = deps.closeTimeoutMs ?? CLOSE_TIMEOUT_MS
+  /** Threads being closed right now, and the closes started by the poll. */
+  const closing = new Set<string>()
+  const closes = new Set<Promise<unknown>>()
+
+  /** `/close` or "close this thread" from Discord. */
+  async function closeCommand(msg: ChatMessage, name: string | undefined, session: SessionRecord, ownerId: string): Promise<void> {
+    if (msg.authorId !== ownerId) {
+      await chat.send(msg.chatId, NOT_OWNER)
+      return
+    }
+    const records = registry.list()
+    const project = projectRecord(session, records)
+    const choices = async (): Promise<ThreadChoice[]> =>
+      project
+        ? Promise.all(openThreads(project.name, records, isTask).map(async (rec) => ({ rec, label: await chat.chatName(rec.threadId!).catch(() => branchSlug(rec)) })))
+        : []
+    if (!name) {
+      if (session.kind === 'thread' && session.threadId === msg.chatId) {
+        if (isTask(session.name)) {
+          await chat.send(msg.chatId, 'This is a task thread from #ideas or #feedback. It is cleaned up when its pull request is merged.')
+          return
+        }
+        await closeThread(session.name)
+        return
+      }
+      if (msg.parentId) {
+        await chat.send(msg.chatId, 'Only branch threads started with claude-discord branch can be closed.')
+        return
+      }
+      await chat.send(msg.chatId, `${CLOSE_USAGE} ${threadList(await choices())}`)
+      return
+    }
+    const all = await choices()
+    const hits = matchThreads(name, all)
+    if (hits.length === 0) {
+      await chat.send(msg.chatId, `No open thread matches "${name}". ${threadList(all)}`)
+      return
+    }
+    if (hits.length > 1) {
+      await chat.send(msg.chatId, `"${name}" fits more than one thread; use the full name. ${threadList(hits)}`)
+      return
+    }
+    const hit = hits[0]
+    const closed = await closeThread(hit.rec.name)
+    if (closed && msg.chatId !== hit.rec.threadId) await chat.send(msg.chatId, `Closed the thread ${hit.label}.`)
+  }
+
+  const within = (path: string, dir: string) => path === dir || path.startsWith(dir.endsWith('/') ? dir : `${dir}/`)
+
+  /**
+   * Close a branch thread: post what it leaves behind, stop its background session, keep its branch,
+   * remove its worktree only when nothing would be lost, archive and lock the thread, and mark the
+   * record closed so nothing more is delivered or posted for it. Returns false when there was nothing to close.
+   */
+  async function closeThread(name: string): Promise<boolean> {
+    if (closing.has(name)) return false
+    closing.add(name)
+    try {
+      const rec = registry.get(name)
+      if (!rec || rec.kind !== 'thread' || !rec.threadId || rec.closedAt) return false
+      // Post what the session already wrote before it goes quiet.
+      const cur = tailers.get(name)
+      if (cur && existsSync(cur.tailer.path)) await drain(rec, cur.tailer, registry.list())
+      registry.update(name, { closedAt: new Date(now()).toISOString(), closeRequestedAt: undefined })
+      activity.forget(name)
+      tailers.delete(name)
+      replyChat.delete(name)
+      waitingNoted.delete(name)
+      lastGrowth.delete(name)
+
+      const proc = live(rec)
+      const host = hostOf(proc)
+      let stopped = host === 'none'
+      let stopFailed = false
+      if (host === 'background') {
+        stopped = proc?.jobId ? await runner.stop(proc.jobId).catch((err) => (log(`${name}: stopping: ${err instanceof Error ? err.message : err}`), false)) : false
+        stopFailed = !stopped
+      }
+      // A worktree that another linked session or a running Claude process works in stays.
+      const inUse =
+        headlessRunning.has(name) ||
+        registry.list().some((r) => r.name !== name && !r.closedAt && within(r.cwd, rec.cwd)) ||
+        liveSessions(claudeHome, deps.isAlive).some((s) => !!s.cwd && within(s.cwd, rec.cwd) && !(stopped && s.pid === proc?.pid))
+      const tree = await runner.closeWorktree(rec.cwd, stopped && !inUse).catch((err) => (log(`${name}: worktree: ${err instanceof Error ? err.message : err}`), null))
+      await chat.send(rec.threadId, closingNote({ rec, tree, host, stopFailed })).catch(() => {})
+      await chat.closeThread(rec.threadId).catch(() => {})
+      log(`${name}: thread closed (session ${stopped ? 'stopped or not running' : `left in ${host}`}${tree ? `, worktree ${tree.removed ? 'removed' : 'kept'}, branch ${tree.branch} kept` : ''})`)
+      return true
+    } finally {
+      closing.delete(name)
+    }
+  }
+
+  /** A close asked for with `branch close` happens once the session is free, or after the timeout. */
+  function closeWhenFree(rec: SessionRecord): boolean {
+    if (rec.kind !== 'thread' || !rec.closeRequestedAt) return false
+    if (closing.has(rec.name)) return true
+    const asked = Date.parse(rec.closeRequestedAt) || 0
+    const overdue = now() - asked >= closeTimeoutMs
+    if (!overdue && !free(rec, live(rec))) return false
+    if (overdue) log(`${rec.name}: closing after waiting ${Math.round(closeTimeoutMs / 60_000)} minutes for the session to be free`)
+    const p = closeThread(rec.name).catch((err) => log(`${rec.name}: closing: ${err instanceof Error ? err.message : err}`))
+    closes.add(p)
+    void p.finally(() => closes.delete(p))
+    return true
   }
 
   /** Handle one Discord message. Resolves once it is queued (deliveries) or handled (control). */
@@ -489,9 +607,9 @@ export function createBridge(deps: BridgeDeps) {
       if (!config) return
       if (!ownerName) ownerName = await chat.userName(config.ownerId).catch(() => 'Owner')
       const records = registry.list()
-      for (const name of [...tailers.keys()]) if (!records.some((r) => r.name === name)) tailers.delete(name)
+      for (const name of [...tailers.keys()]) if (!records.some((r) => r.name === name && !r.closedAt)) tailers.delete(name)
       for (const rec of records) {
-        if (!rec.channelId) continue
+        if (!rec.channelId || rec.closedAt || closing.has(rec.name)) continue
         let cur = tailers.get(rec.name)
         if (cur && cur.sessionId !== rec.claudeSessionId) {
           // The record now points at another session (a restart came back under a new id). Finish the old
@@ -530,6 +648,7 @@ export function createBridge(deps: BridgeDeps) {
           }
         }
         await drain(rec, cur.tailer, records)
+        if (closeWhenFree(rec)) continue
         if (isPaused(rec, records)) {
           activity.endTurn(rec.name)
           continue
@@ -549,13 +668,14 @@ export function createBridge(deps: BridgeDeps) {
    */
   async function idle(): Promise<void> {
     while (true) {
-      const all = [...queues.values()]
+      const all = [...queues.values(), ...closes]
       const done = await Promise.race([Promise.all(all).then(() => true), sleep(pollMs * 2).then(() => false)])
       if (!done) {
         await poll()
         continue
       }
-      if ([...queues.values()].every((p, i) => p === all[i]) && all.length === queues.size) break
+      const after = [...queues.values(), ...closes]
+      if (after.length === all.length && after.every((p, i) => p === all[i])) break
     }
     await activity.flush()
   }
@@ -566,11 +686,11 @@ export function createBridge(deps: BridgeDeps) {
    */
   function tell(name: string, text: string): void {
     const rec = registry.get(name)
-    if (!rec) return
+    if (!rec || rec.closedAt) return
     void enqueue(name, () => deliver(name, rec.threadId ?? rec.channelId!, text))
   }
 
-  return { handleMessage, poll, idle, tell, live: (r: SessionRecord) => live(r), turnOpen: (name: string) => !!activity.current(name) }
+  return { handleMessage, poll, idle, tell, closeThread, live: (r: SessionRecord) => live(r), turnOpen: (name: string) => !!activity.current(name) }
 }
 
 export type Bridge = ReturnType<typeof createBridge>

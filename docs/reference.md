@@ -20,6 +20,7 @@ Messages reach Claude with a label in front, such as `[Discord #site · Ana (mem
 | `unlink <name>` | Stops following a session and its branches. The channel and the sessions stay. |
 | `branch <name> [--session s] [--from-message id] [--task text] [--model m] [--effort e] [--mode auto\|edits\|ask\|plan] [--adopt <id>]` | Starts a thread in the project channel and a background session forked from the project's conversation, in a git worktree when the folder is a repository. Model, effort and mode default to the project's; bypass is refused. You and the project's members are added to the thread. |
 | `branch <name> --adopt <id>` | Backs the thread with a session that already runs instead, for example a child session in the Claude desktop app. `<id>` is a Claude session id or a desktop id (`local_…`); the command waits about 10 seconds for the session to appear. Nothing is launched and nothing the session did before is posted. Model, effort and mode are saved but not applied. |
+| `branch close [<name>]` | Asks the bridge to close a branch thread: the session's own thread when run inside a branch session, otherwise the named one (matched loosely, like `#ideas` tags). The bridge closes it once the session is free, or after 10 minutes. See "Closing a thread" below. |
 | `send <file>... [--text caption] [--outside-project] [--session s]` | Posts files with an optional caption to the session's channel, or a branch's thread. See the path rules below. |
 | `prime [--session s]` | Sends the current rules for Discord messages to a linked session again. Only Claude's one-line reply is posted. |
 | `channel invite <handle>` / `channel remove <handle>` | Adds or removes a person on the project channel and all its branch threads. |
@@ -47,8 +48,22 @@ Handled by the bridge, never given to Claude. They start with `/` or `!` and are
 | `/effort low\|medium\|high\|xhigh\|max` | owner | Changes the effort level. |
 | `cut off from claude` | owner | Cuts the project and all its branches off: nothing is delivered and nothing more is posted. |
 | `reconnect to claude`, `/reconnect` | owner | Turns it back on, from the channel or any of its threads. Nothing from the cut-off time is delivered or posted. |
+| `/close`, `close this thread` | owner | In a branch thread, closes that thread. |
+| `/close <thread name>` | owner | In the project channel, closes the named branch thread. The name is matched loosely against the thread's name and branch name; when nothing or more than one thread fits, the bot lists the open threads. `/close` alone in the channel shows how to use it. |
 
 While a project is cut off, everything sent in its chats is ignored except the owner's reconnect. Settings changes follow the same rules as `set` above.
+
+## Closing a thread
+
+Closing applies to branch threads only. Project channels, and task threads from `#ideas` and `#feedback` (cleaned up when their pull request merges), are not closed this way. A close from Discord happens at once; one from `branch close` waits until the session is free, so a session can close its own thread and finish its reply first. When a thread closes:
+
+- A background session is stopped (`claude stop`) and its job record dropped. A session open in the desktop app or a terminal keeps running there and stops getting Discord messages.
+- The git branch is always kept. The worktree is removed with `git worktree remove` only when it has no uncommitted changes, no untracked files and no commits missing from every remote, and no other session works in it. Otherwise it stays.
+- The bot posts one note in the thread: the branch name, and a warning with the worktree's path when uncommitted changes were left there.
+- The thread is archived and locked. Locking needs the bot's Manage Threads permission; without it the thread is only archived.
+- The record is marked closed (`closedAt`). Messages in the thread are ignored, nothing more is posted, and squares and progress messages still showing for it are removed. `list` shows it as closed.
+
+Sessions are told they may run `branch close` when the owner asks in the session itself or in a message labelled `(owner)`, and never for a `(member)`.
 
 ## Settings
 

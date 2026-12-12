@@ -6,7 +6,7 @@ import type { ChatPort } from './bridge'
 import { findTranscript } from './transcript'
 import type { DiscordApi, ListedMessage, Member } from './discord-api'
 import { compareIds } from './tasks'
-import type { ForkOpts, HeadlessOpts, RestartOpts, Runner, StartOpts } from './runner'
+import type { ForkOpts, HeadlessOpts, RestartOpts, Runner, StartOpts, WorktreeState } from './runner'
 import type { LiveSession } from './inbox'
 import type { SessionRecord } from './registry'
 
@@ -46,6 +46,8 @@ export function fakeChat(names: Record<string, string> = {}, opts: { failReactio
   const reactionLog: string[] = []
   /** The bot's reactions currently on each message. */
   const reactions = new Map<string, string[]>()
+  /** Threads archived and locked, in order. */
+  const closedThreads: string[] = []
   let n = 0
   const chat: ChatPort = {
     async send(chatId, text) {
@@ -82,8 +84,12 @@ export function fakeChat(names: Record<string, string> = {}, opts: { failReactio
     async userName() {
       return 'Alara'
     },
+    async closeThread(threadId) {
+      closedThreads.push(threadId)
+      return { locked: true }
+    },
   }
-  return { chat, posted, messages, reactions, reactionLog }
+  return { chat, posted, messages, reactions, reactionLog, closedThreads }
 }
 
 export function fakeRunner(
@@ -92,6 +98,7 @@ export function fakeRunner(
     fork: (o: ForkOpts) => { sessionId: string; jobId: string; cwd: string }
     start: (o: StartOpts) => { sessionId: string; jobId: string; cwd: string } | Promise<{ sessionId: string; jobId: string; cwd: string }>
     restart: (o: RestartOpts) => { sessionId: string; jobId: string }
+    closeWorktree: (cwd: string, remove: boolean) => WorktreeState | null
   }> = {},
 ) {
   const calls: { fn: string; opts: unknown }[] = []
@@ -114,6 +121,14 @@ export function fakeRunner(
     },
     async remove(jobId) {
       calls.push({ fn: 'remove', opts: jobId })
+    },
+    async stop(jobId) {
+      calls.push({ fn: 'stop', opts: jobId })
+      return true
+    },
+    async closeWorktree(cwd, remove) {
+      calls.push({ fn: 'closeWorktree', opts: { cwd, remove } })
+      return hooks.closeWorktree ? hooks.closeWorktree(cwd, remove) : null
     },
     async gitRoot(cwd) {
       return cwd

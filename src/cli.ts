@@ -24,6 +24,7 @@ import { findLive, hostOf, HOST_LABEL, liveSessions } from './inbox'
 import { noteSessionId } from './bridge'
 import { sendToSession } from './send'
 import { branchSession, findRecord, linkSession, primeSession, type LinkDeps } from './link'
+import { branchSlug, CLOSE_TIMEOUT_MS, matchThreads, openThreads } from './close'
 import { run, type Runner } from './runner'
 import { readTail, transcriptInfo } from './transcript'
 import { LABEL, logPath, plistPath, plistText } from './launchd'
@@ -62,6 +63,7 @@ const USAGE = `usage: claude-discord <command>
   link [--session <id>] [--name n] [--channel-name n] [--channel <id>] [--invite handle]... [--history n]
   unlink <name>
   branch <name> [--session s] [--from-message id] [--task text] [--model m] [--effort e] [--mode auto|edits|ask|plan] [--adopt <session id>]
+  branch close [<name>]                     close a branch thread (inside a branch session, its own)
   send <file>... [--text caption] [--outside-project] [--session s]
                                             post images or files to the session's channel or thread
   prime [--session s]                       send the current Discord rules to a linked session again
@@ -151,6 +153,7 @@ async function dispatch(argv: string[], deps: CliDeps): Promise<void> {
     case 'unlink':
       return unlink(sub, deps, reg)
     case 'branch':
+      if (sub === 'close') return branchClose(p, rest[0], deps, reg)
       return branch(p, sub, deps, reg)
     case 'send':
       return send(p, deps, reg)
@@ -486,6 +489,45 @@ async function branch(p: Parsed, name: string | undefined, deps: CliDeps, reg: R
   })
 }
 
+/**
+ * Ask the bridge to close a branch thread. It closes it once the session is free, so this works from
+ * inside the very session being closed.
+ */
+async function branchClose(p: Parsed, name: string | undefined, deps: CliDeps, reg: Registry): Promise<void> {
+  const key = flag(p, 'session') ?? deps.env.CLAUDE_CODE_SESSION_ID
+  const here = key ? findRecord(reg, key) : null
+  const tasks = openTasks(deps.home).list()
+  const isTask = (n: string) => tasks.some((t) => t.record === n)
+  let rec: SessionRecord | null = null
+  if (!name) {
+    if (!here) fail('usage: claude-discord branch close <name>, or run it inside a branch session to close its own thread')
+    rec = here
+  } else {
+    rec = reg.get(name)
+    if (!rec) {
+      const records = reg.list()
+      const projects = here ? [projectOf(here)] : records.filter((r) => r.kind === 'project').map((r) => r.name)
+      const open = projects.flatMap((pr) => openThreads(pr, records, isTask))
+      const hits = matchThreads(name!, open.map((r) => ({ rec: r, label: branchSlug(r) })))
+      if (hits.length !== 1) {
+        const names = open.map((r) => r.name).join(', ') || 'none'
+        fail(`${hits.length ? `"${name}" fits more than one thread` : `no open branch thread matches "${name}"`}. Open branch threads: ${names}`)
+      }
+      rec = hits[0].rec
+    }
+  }
+  if (rec!.kind !== 'thread' || !rec!.threadId) fail(`${rec!.name} is a project channel, not a branch thread; only branch threads can be closed`)
+  if (rec!.closedAt) fail(`the thread of ${rec!.name} is already closed`)
+  if (isTask(rec!.name)) fail(`${rec!.name} is a task from #ideas or #feedback; it is cleaned up when its pull request is merged`)
+  reg.update(rec!.name, { closeRequestedAt: (deps.now?.() ?? new Date()).toISOString() })
+  const minutes = Math.round(CLOSE_TIMEOUT_MS / 60_000)
+  if (here && here.name === rec!.name) {
+    deps.out(`The thread of ${rec!.name} closes when this turn ends: the bridge then stops this session, keeps its branch and archives the thread. End your turn now with a short goodbye.`)
+  } else {
+    deps.out(`The thread of ${rec!.name} closes once its session is free (at most ${minutes} minutes). Its branch is kept.`)
+  }
+}
+
 async function send(p: Parsed, deps: CliDeps, reg: Registry): Promise<void> {
   const files = p.positional.slice(1)
   if (files.length === 0) fail('usage: claude-discord send <file>... [--text caption] [--outside-project] [--session s]')
@@ -536,7 +578,7 @@ async function eachBranchThread(
   change: (threadId: string) => Promise<void>,
   verb: 'add' | 'remove',
 ): Promise<void> {
-  const threads = reg.list().filter((r) => r.kind === 'thread' && r.parent === project.name && r.threadId)
+  const threads = reg.list().filter((r) => r.kind === 'thread' && r.parent === project.name && r.threadId && !r.closedAt)
   let done = 0
   for (const t of threads) {
     try {
@@ -623,7 +665,7 @@ async function list(deps: CliDeps, reg: Registry): Promise<void> {
     const host = hostOf(findLive(deps.claudeHome, r.claudeSessionId, deps.isAlive))
     rows.push([
       r.name,
-      r.kind === 'thread' ? `thread of ${r.parent}` : 'project',
+      r.kind === 'thread' ? `thread of ${r.parent}${r.closedAt ? ' (closed)' : r.closeRequestedAt ? ' (closing)' : ''}` : 'project',
       (r.kind === 'thread' ? r.threadId : r.channelId) ?? '-',
       r.paused ? 'yes' : 'no',
       `${r.model ?? 'default'}/${r.effort ?? 'default'}/${r.permissionMode}`,

@@ -27,10 +27,12 @@ async function runBridge(token: string): Promise<void> {
     unreact: (chatId, messageId, emoji) => ready().unreact(chatId, messageId, emoji),
     chatName: (chatId) => ready().chatName(chatId),
     userName: (userId) => ready().userName(userId),
+    closeThread: (threadId) => ready().closeThread(threadId),
   }
   const registry = openRegistry(homeDir())
   const runner = createRunner('claude', { claudeHome: claudeHome(), log })
   let engine: TaskEngine | null = null
+  const tasks = openTasks(homeDir())
   const bridge = createBridge({
     registry,
     claudeHome: claudeHome(),
@@ -38,10 +40,11 @@ async function runBridge(token: string): Promise<void> {
     chat,
     log,
     onTurnEnd: (s) => engine?.onTurnEnd(s),
+    isTask: (name) => tasks.list().some((t) => t.record === name),
   })
   engine = createTaskEngine({
     registry,
-    tasks: openTasks(homeDir()),
+    tasks,
     api: createDiscordApi(token),
     chat: loggedChat(chat, log, () => 'task'),
     runner,

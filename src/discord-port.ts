@@ -87,6 +87,17 @@ export function createDiscordPort(
       const u = await client.users.fetch(userId)
       return u.globalName ?? u.username
     },
+    async closeThread(threadId) {
+      try {
+        await client.rest.patch(Routes.channel(threadId), { body: { archived: true, locked: true } })
+        return { locked: true }
+      } catch (err) {
+        // Locking needs Manage Threads; the bot can still archive a thread it created.
+        log(`locking thread ${threadId} failed (${err instanceof Error ? err.message : err}); archiving it only`)
+        await client.rest.patch(Routes.channel(threadId), { body: { archived: true } })
+        return { locked: false }
+      }
+    },
   }
 
   /** Names for a message's mentions, from what discord.js already has cached. */

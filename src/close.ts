@@ -1,0 +1,60 @@
+/** Closing a branch thread: which thread a name means, and what the closing note says. */
+import { tokens } from './projects'
+import { HOST_LABEL, type Host } from './inbox'
+import type { SessionRecord } from './registry'
+import type { WorktreeState } from './runner'
+
+/** How long a requested close waits for the session to be free before it closes anyway. */
+export const CLOSE_TIMEOUT_MS = 10 * 60_000
+
+export type ThreadChoice = { rec: SessionRecord; label: string }
+
+/** Open branch threads of a project. Task threads from #ideas and #feedback are not among them. */
+export function openThreads(project: string, records: SessionRecord[], isTask: (name: string) => boolean = () => false): SessionRecord[] {
+  return records.filter((r) => r.kind === 'thread' && r.parent === project && r.threadId && !r.closedAt && !isTask(r.name))
+}
+
+/** The part of a thread record's name after "<project>--". */
+export function branchSlug(rec: SessionRecord): string {
+  return rec.parent && rec.name.startsWith(`${rec.parent}--`) ? rec.name.slice(rec.parent.length + 2) : rec.name
+}
+
+/**
+ * The threads a name fits, matched like #ideas tags: every word of the name, in order, among the words
+ * of the thread's Discord name, its branch name or its record name; case and punctuation ignored. An
+ * exact match wins over partial ones.
+ */
+export function matchThreads(name: string, choices: ThreadChoice[]): ThreadChoice[] {
+  const want = tokens(name)
+  if (want.length === 0) return []
+  const namesOf = (c: ThreadChoice) => [c.label, branchSlug(c.rec), c.rec.name]
+  const exact = choices.filter((c) => namesOf(c).some((n) => tokens(n).join('') === want.join('')))
+  if (exact.length) return exact
+  return choices.filter((c) =>
+    namesOf(c).some((n) => {
+      const have = tokens(n)
+      let i = 0
+      for (const w of have) if (w === want[i]) i++
+      return i === want.length || (want.join('').length >= 4 && have.join('').includes(want.join('')))
+    }),
+  )
+}
+
+export function threadList(choices: ThreadChoice[]): string {
+  return choices.length ? `Open threads: ${choices.map((c) => c.label).join(', ')}.` : 'This project has no open branch threads.'
+}
+
+export const CLOSE_USAGE = 'To close a branch thread, send /close inside it, or /close <thread name> here.'
+
+/** The note posted in a thread as it closes. */
+export function closingNote(o: { rec: SessionRecord; tree: WorktreeState | null; host: Host; stopFailed?: boolean }): string {
+  const { tree } = o
+  const lines = [tree ? `Closing this thread. The branch ${tree.branch} is kept.` : `Closing this thread (${o.rec.name}).`]
+  if (tree?.removed) lines.push('Its worktree had nothing uncommitted or unpushed and was removed.')
+  else if (tree?.dirty) lines.push(`Warning: the worktree at ${tree.path} has uncommitted changes. It was left in place.`)
+  else if (tree && tree.unpushed > 0) lines.push(`The worktree at ${tree.path} has ${tree.unpushed} commit(s) not pushed anywhere. It was left in place.`)
+  else if (tree) lines.push(`The worktree at ${tree.path} was left in place.`)
+  if (o.stopFailed) lines.push('Its background session did not stop; the owner can stop it on their computer.')
+  else if (o.host === 'desktop' || o.host === 'terminal') lines.push(`Its session is still open in ${HOST_LABEL[o.host]} and no longer gets messages from Discord.`)
+  return lines.join(' ')
+}

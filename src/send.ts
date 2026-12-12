@@ -64,6 +64,7 @@ export type SendOpts = {
 export async function sendToSession(o: SendOpts): Promise<{ chatId: string; id: string; attachments: { name: string; size: number }[] }> {
   const rec = o.record
   if (isPaused(rec, o.registry.list())) throw new Error(`${rec.name} is cut off from Discord`)
+  if (rec.closedAt) throw new Error(`the thread of ${rec.name} is closed`)
   const chatId = rec.kind === 'thread' ? rec.threadId : rec.channelId
   if (!chatId) throw new Error(`${rec.name} has no Discord channel`)
   if (o.files.length === 0) throw new Error('name at least one file to send')

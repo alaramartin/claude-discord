@@ -1,4 +1,4 @@
-import { existsSync, rmSync } from 'fs'
+import { existsSync, realpathSync, rmSync } from 'fs'
 import { dirname, join, resolve } from 'path'
 import type { Effort, PermissionMode } from './registry'
 
@@ -45,6 +45,17 @@ export type Runner = {
   restart(opts: RestartOpts): Promise<{ sessionId: string; jobId: string }>
   /** Stop and remove a background session. */
   remove(jobId: string): Promise<void>
+  /**
+   * Stop a background session and drop its job record, leaving its worktree and branch alone. Returns
+   * false when the process is still running afterwards.
+   */
+  stop(jobId: string): Promise<boolean>
+  /**
+   * What is left in a linked git worktree, and with `remove`, remove it when it has nothing uncommitted
+   * (untracked files included) and no commits missing from every remote. The branch is never deleted.
+   * Null when cwd is not a linked worktree.
+   */
+  closeWorktree(cwd: string, remove: boolean): Promise<WorktreeState | null>
   /** Top folder of the git repository containing cwd, or null. */
   gitRoot(cwd: string): Promise<string | null>
 }
@@ -116,6 +127,16 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 export type Worktree = { root: string; branch: string }
 
+export type WorktreeState = {
+  path: string
+  branch: string
+  /** Uncommitted changes or untracked files. */
+  dirty: boolean
+  /** Commits on the branch that no remote has. */
+  unpushed: number
+  removed: boolean
+}
+
 /** Rebuild a removed worktree at `path` on its branch, starting from the repository's current HEAD. */
 export async function restoreWorktree(tree: Worktree, path: string, exec: Exec = run): Promise<void> {
   const add = await exec(['git', '-C', tree.root, 'worktree', 'add', '-b', tree.branch, path], tree.root, 30_000)
@@ -133,8 +154,15 @@ async function worktreeOf(cwd: string, exec: Exec = run): Promise<Worktree | nul
       exec(['git', '-C', cwd, 'branch', '--show-current'], cwd, 10_000),
     ])
     if (common.code !== 0 || top.code !== 0 || !branch.stdout.trim()) return null
-    const commonDir = resolve(cwd, common.stdout.trim())
-    if (commonDir === resolve(top.stdout.trim(), '.git')) return null
+    const real = (p: string) => {
+      try {
+        return realpathSync(p)
+      } catch {
+        return p
+      }
+    }
+    const commonDir = real(resolve(cwd, common.stdout.trim()))
+    if (commonDir === real(resolve(top.stdout.trim(), '.git'))) return null
     return { root: dirname(commonDir), branch: branch.stdout.trim() }
   } catch {
     return null
@@ -190,6 +218,16 @@ export function createRunner(claude = 'claude', opts: RunnerOpts = {}): Runner {
     rmSync(join(opts.claudeHome, 'jobs', jobId), { recursive: true, force: true })
   }
 
+  /** `claude stop`, then wait up to 20 seconds for the process to exit. Returns whether it did. */
+  async function stopJob(jobId: string): Promise<boolean> {
+    await exec([claude, 'stop', jobId], here(), 30_000)
+    for (let i = 0; i < 40; i++) {
+      if (!running(await listed(jobId))) return true
+      await wait(500)
+    }
+    return !running(await listed(jobId))
+  }
+
   async function launchBg(args: string[], cwd: string, name: string, since: number) {
     const r = await exec([claude, ...args], cwd, 60_000)
     if (r.code !== 0) throw new Error(`claude --bg failed: ${(r.stderr || r.stdout).trim().split('\n')[0]}`)
@@ -222,8 +260,7 @@ export function createRunner(claude = 'claude', opts: RunnerOpts = {}): Runner {
      */
     async restart(o) {
       const tree = await worktreeOf(o.cwd, exec)
-      await exec([claude, 'stop', o.jobId], here(), 30_000)
-      for (let i = 0; i < 40 && running(await listed(o.jobId)); i++) await wait(500)
+      await stopJob(o.jobId)
       for (let i = 0; i < 3 && (await listed(o.jobId)); i++) {
         const rm = await exec([claude, 'rm', o.jobId], here(), 30_000)
         if (!(await listed(o.jobId))) break
@@ -253,6 +290,29 @@ export function createRunner(claude = 'claude', opts: RunnerOpts = {}): Runner {
       await exec([claude, 'stop', jobId], here(), 30_000)
       await wait(2000)
       await exec([claude, 'rm', jobId], here(), 30_000)
+    },
+    async stop(jobId) {
+      // `claude rm` would delete a clean worktree together with its branch, so only the job record goes.
+      if (!(await stopJob(jobId))) return false
+      dropJobRecord(jobId)
+      return true
+    },
+    async closeWorktree(cwd, remove) {
+      const tree = await worktreeOf(cwd, exec)
+      if (!tree) return null
+      const state: WorktreeState = { path: cwd, branch: tree.branch, dirty: true, unpushed: 0, removed: false }
+      const status = await exec(['git', '-C', cwd, 'status', '--porcelain'], cwd, 30_000)
+      if (status.code !== 0) return state
+      state.dirty = status.stdout.trim() !== ''
+      const ahead = await exec(['git', '-C', cwd, 'rev-list', '--count', 'HEAD', '--not', '--remotes'], cwd, 30_000)
+      // When git cannot tell, count it as unpushed so the worktree stays.
+      state.unpushed = ahead.code === 0 ? Number(ahead.stdout.trim()) || 0 : 1
+      if (!remove || state.dirty || state.unpushed > 0) return state
+      // Without --force, git refuses to remove a worktree with changes. The branch stays.
+      const rm = await exec(['git', '-C', tree.root, 'worktree', 'remove', cwd], tree.root, 30_000)
+      state.removed = rm.code === 0 && !existsSync(cwd)
+      if (!state.removed) log(`could not remove the worktree ${cwd}: ${(rm.stderr || rm.stdout).trim().split('\n').at(-1) ?? ''}`)
+      return state
     },
     async gitRoot(cwd) {
       try {

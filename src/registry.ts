@@ -30,6 +30,10 @@ export type SessionRecord = {
   effort?: Effort
   permissionMode: PermissionMode
   createdAt: string
+  /** Thread only: `branch close` asked for the thread to be closed at this time; the bridge closes it once the session is free. */
+  closeRequestedAt?: string
+  /** Thread only: when the thread was closed. Nothing is delivered or posted for a closed thread. */
+  closedAt?: string
 }
 
 export type Config = {

@@ -33,6 +33,7 @@ If you turned off Public Bot first and saving failed with "Private application c
    - Add Reactions
    - Manage Channels
    - Manage Roles
+   - Manage Threads (to lock threads it closes)
    - Create Invite
 4. Copy the generated URL at the bottom, open it in your browser, pick your server and click **Authorize**.
 

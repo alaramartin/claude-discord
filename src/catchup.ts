@@ -159,7 +159,7 @@ export function createCatchUp(deps: CatchUpDeps) {
     const out = new Map<string, Chat>()
     for (const r of records) if (r.kind === 'project' && r.channelId) out.set(r.channelId, { chatId: r.channelId, parentId: null, project: r, record: r })
     for (const r of records) {
-      if (r.kind !== 'thread' || !r.threadId) continue
+      if (r.kind !== 'thread' || !r.threadId || r.closedAt) continue
       const project = records.find((p) => p.kind === 'project' && p.name === projectOf(r)) ?? r
       out.set(r.threadId, { chatId: r.threadId, parentId: r.channelId ?? null, project, record: r })
     }
