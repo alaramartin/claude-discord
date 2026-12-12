@@ -88,14 +88,14 @@ export const PROGRESS_FIRST_MS = 30 * SEC
 
 /**
  * When the next progress update is due, as time since the turn started, given how long it has run.
- * The first message at 30 seconds; then every minute until 10 minutes; every 10 minutes until 70
+ * The first message at 30 seconds; then every minute until 10 minutes; every 4 minutes until 90
  * minutes; every 30 minutes after that.
  */
 export function nextProgressAt(elapsedMs: number): number {
   if (elapsedMs < PROGRESS_FIRST_MS) return PROGRESS_FIRST_MS
   if (elapsedMs < 10 * MIN) return (Math.floor(elapsedMs / MIN) + 1) * MIN
-  if (elapsedMs < 70 * MIN) return (Math.floor(elapsedMs / (10 * MIN)) + 1) * 10 * MIN
-  return 70 * MIN + (Math.floor((elapsedMs - 70 * MIN) / (30 * MIN)) + 1) * 30 * MIN
+  if (elapsedMs < 90 * MIN) return 10 * MIN + (Math.floor((elapsedMs - 10 * MIN) / (4 * MIN)) + 1) * 4 * MIN
+  return 90 * MIN + (Math.floor((elapsedMs - 90 * MIN) / (30 * MIN)) + 1) * 30 * MIN
 }
 
 /** "45s", "3m 05s", "1h 12m". */
