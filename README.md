@@ -87,7 +87,7 @@ A private channel for you and the bot, made with `claude-discord ideas create`. 
 [site] (opus) redo the header
 ```
 
-The `[tag]` names the project folder and does not need to match exactly. `(opus)`, `(sonnet)` or `(haiku)` picks the model; Sonnet is the default (the `taskModel` setting changes it). Add `(note)` or `(not yet)` to keep a message as a note that nothing acts on, and react 👍 to it later if you change your mind.
+The `[tag]` names the project folder and does not need to match exactly. Without a tag, the bot looks for a project's name in the message and asks you when it finds none or more than one. `(opus)`, `(sonnet)` or `(haiku)` picks the model; Sonnet is the default (the `taskModel` setting changes it). Add `(note)` or `(not yet)` to keep a message as a note that nothing acts on, and react 👍 to it later if you change your mind.
 
 Each idea becomes a task: a thread, its own Claude session on a new branch, and a pull request you review later. If anything is unclear (which project, what you meant, whether the project has a GitHub repository), the bot asks you in Discord with a mention, so you get a notification. Reply to its message to answer. Tasks run one at a time, oldest first.
 

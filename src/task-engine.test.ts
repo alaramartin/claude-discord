@@ -230,12 +230,73 @@ describe('#ideas', () => {
     expect(store.get(b)!.project).toBe('/p/site')
   })
 
-  test('no tag: asked which project', async () => {
+  test('no tag and no project named: asked which project, linked folders listed', async () => {
     const t = setup()
     const a = await t.idea('tidy up')
     await t.engine.tick()
     expect(store.get(a)!.state).toBe('question')
-    expect(t.apiCalls.some((c) => c.fn === 'sendMessage' && String(c.args[1]).includes('Which project is this for?\n1. /work/cd'))).toBe(true)
+    const q = t.apiCalls.find((c) => c.fn === 'sendMessage' && String(c.args[1]).includes('Which project'))!
+    expect(q.args[1]).toBe(`<@${OWNER}> Which project is this for?\n1. /work/cd\nReply to this message with a number, a path or a project name.`)
+  })
+
+  test('no tag, one project named in the words: starts there with no question and says why', async () => {
+    const t = setup({ config: { ideaThreads: 'idea-message' } })
+    const a = await t.idea('(opus) add a clock to the widgets: "widgets for site"')
+    await t.engine.tick()
+    expect(store.get(a)).toMatchObject({ state: 'working', project: '/p/desk-tools/widgets', projectGuess: 'widgets', model: 'opus' })
+    expect(t.apiCalls.some((c) => c.fn === 'sendMessage' && String(c.args[1]).includes('Which project'))).toBe(false)
+    expect(t.posted.find((p) => p.chatId === store.get(a)!.threadId)!.text).toBe(
+      'Project: /p/desk-tools/widgets, picked because the message mentions "widgets". Model: opus.',
+    )
+    expect(reg.readConfig()!.aliases).toBeUndefined()
+  })
+
+  test('no tag, project named, thread in a project channel: the link back names the folder', async () => {
+    const t = setup()
+    const a = await t.idea('the widgets need a dark mode')
+    await t.engine.tick()
+    const link = t.apiCalls.find((c) => c.fn === 'sendMessage' && String(c.args[1]).startsWith('Working on it in'))!
+    expect(link.args[1]).toBe(
+      `Working on it in https://discord.com/channels/${G}/${store.get(a)!.threadChannel}/${store.get(a)!.threadId}. Project: /p/desk-tools/widgets, picked because the message mentions "widgets".`,
+    )
+  })
+
+  test('no tag, several projects named: asked, named folders first, then linked ones', async () => {
+    const t = setup()
+    const a = await t.idea('fix the site header')
+    await t.engine.tick()
+    expect(store.get(a)!.state).toBe('question')
+    const q = t.apiCalls.find((c) => c.fn === 'sendMessage' && String(c.args[1]).includes('Which project'))!
+    expect(q.args[1]).toBe(`<@${OWNER}> Which project is this for?\n1. /p/old/site\n2. /p/site\n3. /work/cd\nReply to this message with a number, a path or a project name.`)
+    // The answer picks one; no alias is saved, as there is no tag.
+    expect(await t.engine.onMessage(t.msg({ content: '2', replyTo: store.get(a)!.question!.messageId! }))).toBe(true)
+    await t.engine.tick()
+    expect(store.get(a)).toMatchObject({ project: '/p/site', state: 'working' })
+    expect(reg.readConfig()!.aliases).toBeUndefined()
+  })
+
+  test('a task already waiting on a question keeps it through a sweep', async () => {
+    const t = setup()
+    const a = await t.idea('fix the site header')
+    await t.engine.tick()
+    const before = store.get(a)!.question
+    const again = t.make()
+    again.sweepSoon()
+    await again.tick()
+    expect(store.get(a)).toMatchObject({ state: 'question', question: before })
+  })
+
+  test('a note with no tag that gets a 👍 guesses its project the same way', async () => {
+    const t = setup({ config: { ideaThreads: 'idea-message' } })
+    const a = await t.idea('(not yet) the widgets need a dark mode')
+    await t.engine.onReaction({ channelId: IDEAS, messageId: a, emoji: '👍', userId: OWNER })
+    await t.engine.tick()
+    expect(store.get(a)).toMatchObject({ state: 'working', project: '/p/desk-tools/widgets', projectGuess: 'widgets' })
+    const b = await t.idea('(not yet) tidy up')
+    store.update(a, (x) => (x.state = 'pr'))
+    await t.engine.onReaction({ channelId: IDEAS, messageId: b, emoji: '👍', userId: OWNER })
+    await t.engine.tick()
+    expect(store.get(b)!.question!.text).toStartWith('Which project is this for?\n1. /work/cd')
   })
 
   test('notes get 📝 only, live and after downtime; an owner 👍 makes them tasks', async () => {

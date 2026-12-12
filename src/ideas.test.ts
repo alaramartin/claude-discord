@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { isNote, isThumbsUp, parseIdea, stripNoteMarkers } from './ideas'
-import { matchProject, parseProjectAnswer, tagFits, type Candidate } from './projects'
+import { guessProject, matchProject, parseProjectAnswer, tagFits, withoutQuotes, type Candidate } from './projects'
 import { backoffMs, feedbackDecision, ideaDecision, nextToStart, reactionDiff, type Task } from './tasks'
 
 describe('parseIdea', () => {
@@ -63,6 +63,84 @@ describe('project matching', () => {
     expect(parseProjectAnswer('old site', options, {}, folders)).toBe('/p/old/site')
     expect(parseProjectAnswer('widgets', [], {}, folders)).toBe('/p/desk-tools/widgets')
     expect(parseProjectAnswer('???', options, {}, folders)).toBeNull()
+  })
+})
+
+describe('guessing the project of an idea with no tag', () => {
+  const c = (path: string, via = 'folder'): Candidate => ({ path, via })
+  const home = '/Users/me/Projects'
+  const linked = [c(`${home}/berkeley-wayfinder`, 'berkeley-wayfinder'), c(`${home}/claude-discord`, 'claude-discord')]
+  const folders = [
+    ...linked,
+    c(`${home}/berkeley-wayfinder`),
+    c(`${home}/claude-discord`),
+    c(`${home}/laptop-tools`),
+    c(`${home}/laptop-tools/mantras`),
+    c(`${home}/laptop-tools/tab`),
+    c(`${home}/old`),
+    c(`${home}/site`),
+    c(`${home}/old/site`),
+  ]
+
+  test('the mantras example picks the mantras folder, not a linked one', () => {
+    const text = 'add to my mantras txt file: "winning is the only option", "claude discord rules"'
+    expect(guessProject(text, {}, folders)).toEqual({ winner: `${home}/laptop-tools/mantras`, name: 'mantras' })
+  })
+
+  test('whole words only: tab does not match table, and short names are skipped', () => {
+    expect(guessProject('sort the table', {}, folders)).toEqual({ options: [] })
+    expect(guessProject('fix the tab bar', {}, folders)).toEqual({ options: [] })
+    expect(guessProject('clean up the old code', {}, folders)).toEqual({ options: [] })
+    expect(guessProject('a mantra a day', {}, folders)).toEqual({ options: [] })
+    // The whole-word rule holds for long names too.
+    expect(guessProject('sort the tables', {}, [c('/p/table')])).toEqual({ options: [] })
+    expect(guessProject('sort the table', {}, [c('/p/table')])).toEqual({ winner: '/p/table', name: 'table' })
+  })
+
+  test('a name only inside quotes does not count', () => {
+    expect(guessProject('write "update the mantras" on the board', {}, folders)).toEqual({ options: [] })
+    expect(guessProject('write “mantras” on the board', {}, folders)).toEqual({ options: [] })
+    expect(guessProject("write 'mantras' on the board", {}, folders)).toEqual({ options: [] })
+    expect(guessProject("write ‘mantras’ on the board", {}, folders)).toEqual({ options: [] })
+    // Apostrophes do not start a quote.
+    expect(guessProject("don't touch the mantras", {}, folders)).toEqual({ winner: `${home}/laptop-tools/mantras`, name: 'mantras' })
+    expect(withoutQuotes("the users' files in 'it doesn't work' now")).toBe("the users' files in   now")
+    // An unclosed quote hides nothing.
+    expect(guessProject('add "more to mantras', {}, folders)).toEqual({ winner: `${home}/laptop-tools/mantras`, name: 'mantras' })
+  })
+
+  test('multi-word names: words next to each other and in order, or run together', () => {
+    const wayfinder = { winner: `${home}/berkeley-wayfinder`, name: 'berkeley-wayfinder' }
+    expect(guessProject('Berkeley Wayfinder needs a dark mode', {}, folders)).toEqual(wayfinder)
+    expect(guessProject('in berkeley-wayfinder, fix the map', {}, folders)).toEqual(wayfinder)
+    expect(guessProject('berkeleywayfinder: fix the map', {}, folders)).toEqual(wayfinder)
+    expect(guessProject('wayfinder in berkeley', {}, folders)).toEqual({ options: [] })
+    expect(guessProject('berkeley has a great wayfinder', {}, folders)).toEqual({ options: [] })
+  })
+
+  test('several folders give sorted options', () => {
+    expect(guessProject('copy the mantras into the claude-discord README', {}, folders)).toEqual({
+      options: [`${home}/claude-discord`, `${home}/laptop-tools/mantras`],
+    })
+    expect(guessProject('fix the site header', {}, folders)).toEqual({ options: [`${home}/old/site`, `${home}/site`] })
+  })
+
+  test('a name inside a longer match is dropped', () => {
+    const withDiscord = [...folders, c(`${home}/discord`)]
+    expect(guessProject('the claude-discord README', {}, withDiscord)).toEqual({ winner: `${home}/claude-discord`, name: 'claude-discord' })
+    expect(guessProject('post it to discord', {}, withDiscord)).toEqual({ winner: `${home}/discord`, name: 'discord' })
+  })
+
+  test('alias keys match, and win over folders', () => {
+    const aliases = { 'pep talk': `${home}/laptop-tools/mantras`, cd: `${home}/claude-discord` }
+    expect(guessProject('a new line for pep talk', aliases, folders)).toEqual({ winner: `${home}/laptop-tools/mantras`, name: 'pep talk' })
+    expect(guessProject('pep talk line, and fix claude-discord', aliases, folders)).toEqual({ winner: `${home}/laptop-tools/mantras`, name: 'pep talk' })
+    // A short alias key is skipped for guessing.
+    expect(guessProject('cd into it', aliases, folders)).toEqual({ options: [] })
+  })
+
+  test('a linked record answers to its name', () => {
+    expect(guessProject('the bridge bot needs a fix', {}, [c('/p/claude-discord', 'bridge-bot')])).toEqual({ winner: '/p/claude-discord', name: 'bridge-bot' })
   })
 })
 

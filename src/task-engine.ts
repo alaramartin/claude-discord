@@ -12,7 +12,7 @@ import type { GitHub } from './github'
 import { parsePrUrl, sameRepo } from './github'
 import type { LiveSession } from './inbox'
 import { isNote, isThumbsUp, parseIdea, stripNoteMarkers } from './ideas'
-import { expandHome, findCandidates, matchProject, parseProjectAnswer, type Candidate } from './projects'
+import { expandHome, findCandidates, guessProject, matchProject, parseProjectAnswer, type Candidate } from './projects'
 import { slugify, uniqueName, type Config, type Registry, type SessionRecord } from './registry'
 import type { Runner } from './runner'
 import { parsePrMarker } from './cloud-core'
@@ -147,9 +147,19 @@ export function createTaskEngine(deps: TaskEngineDeps) {
       ask(base, projectQuestion(`Which project is "${idea.tag}"?`, found.options))
       return
     }
+    const guess = guessProject(idea.request, c.aliases ?? {}, candidates())
+    if ('winner' in guess) {
+      tasks.put({ ...base, project: guess.winner, projectGuess: guess.name })
+      return
+    }
     tasks.put(base)
+    ask(base, untaggedQuestion(guess.options))
+  }
+
+  /** "Which project is this for?" for an idea with no tag: folders its words named first, then linked folders. */
+  function untaggedQuestion(found: string[]): Question {
     const linked = registry.list().filter((r) => r.kind === 'project').map((r) => r.cwd)
-    ask(base, projectQuestion('Which project is this for?', [...new Set(linked)].slice(0, 9)))
+    return projectQuestion('Which project is this for?', [...new Set([...found, ...linked])].slice(0, 9))
   }
 
   function projectQuestion(lead: string, options: string[]): Question {
@@ -264,9 +274,17 @@ export function createTaskEngine(deps: TaskEngineDeps) {
         tasks.put(fresh)
         return ask(fresh, projectQuestion(`Which project is "${idea.tag}"?`, found.options))
       }
+    } else {
+      const guess = guessProject(idea.request, c.aliases ?? {}, candidates())
+      if ('winner' in guess) {
+        fresh.project = guess.winner
+        fresh.projectGuess = guess.name
+      } else {
+        tasks.put(fresh)
+        return ask(fresh, untaggedQuestion(guess.options))
+      }
     }
     tasks.put(fresh)
-    if (!fresh.project) ask(fresh, projectQuestion('Which project is this for?', []))
   }
 
   // ---------- answers ----------
@@ -449,15 +467,18 @@ export function createTaskEngine(deps: TaskEngineDeps) {
       const people = [c.ownerId, ...(parent?.members ?? [])]
       for (const id of new Set(people)) await api.addThreadMember(thread.id, id).catch(fail(`task ${t.id}: adding ${id} to the thread`))
       tasks.update(t.id, (x) => ((x.threadId = thread.id), (x.threadChannel = channelId)))
+      // An idea with no tag whose words named the project: say which folder that picked and why.
+      const guessed = t.projectGuess ? `, picked because the message mentions "${t.projectGuess}"` : ''
       if (linkBack) {
+        const link = `Working on it in https://discord.com/channels/${c.guildId}/${channelId}/${thread.id}`
         await api
-          .sendMessage(t.source.channelId, `Working on it in https://discord.com/channels/${c.guildId}/${channelId}/${thread.id}`, { replyTo: t.source.messageId })
+          .sendMessage(t.source.channelId, guessed ? `${link}. Project: ${path}${guessed}.` : link, { replyTo: t.source.messageId })
           .catch(fail(`task ${t.id}: link back`))
       }
       const intro =
         t.source.kind === 'feedback'
           ? `Feedback from ${t.source.authorName}, approved by the owner. Project: ${path}. Model: ${t.model}.`
-          : `Project: ${path}. Model: ${t.model}.`
+          : `Project: ${path}${guessed}. Model: ${t.model}.`
       await chat.send(thread.id, intro).catch(fail(`task ${t.id}: intro`))
     } else if (t.source.kind === 'feedback') {
       parent = registry.get(c.feedback?.find((f) => f.channelId === t.source.channelId)?.project ?? '')

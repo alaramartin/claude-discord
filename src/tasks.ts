@@ -42,6 +42,8 @@ export type Task = {
   tag?: string
   /** Project folder. */
   project?: string
+  /** The project name found in the words of an idea with no tag, when that picked the folder. */
+  projectGuess?: string
   model: string
   /** 'pr' works on a branch and opens a pull request; 'direct' changes the folder in place. */
   mode: 'pr' | 'direct'
