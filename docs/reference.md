@@ -20,7 +20,7 @@ Messages reach Claude with a label in front, such as `[Discord #site · Ana (mem
 | `unlink <name>` | Stops following a session and its branches. The channel and the sessions stay. |
 | `branch <name> [--session s] [--from-message id] [--task text] [--model m] [--effort e] [--mode auto\|edits\|ask\|plan] [--adopt <id>]` | Starts a thread in the project channel and a background session forked from the project's conversation, in a git worktree when the folder is a repository. Model, effort and mode default to the project's; bypass is refused. You and the project's members are added to the thread. |
 | `branch <name> --adopt <id>` | Backs the thread with a session that already runs instead, for example a child session in the Claude desktop app. `<id>` is a Claude session id or a desktop id (`local_…`); the command waits about 10 seconds for the session to appear. Nothing is launched and nothing the session did before is posted. Model, effort and mode are saved but not applied. |
-| `branch close [<name>]` | Asks the bridge to close a branch thread: the session's own thread when run inside a branch session, otherwise the named one (matched loosely, like `#ideas` tags). The bridge closes it once the session is free, or after 10 minutes. See "Closing a thread" below. |
+| `branch close [<name>]` | Asks the bridge to close a branch or task thread: the session's own thread when run inside a branch or task session, otherwise the named one (matched loosely, like `#ideas` tags). The bridge closes it once the session is free, or after 10 minutes. See "Closing a thread" below. |
 | `branch rename [<name>] <new name>` | Renames a thread on Discord: the session's own thread when run inside a thread session with only a new name, otherwise the named one. Quote names with spaces. See "Renaming a thread" below. |
 | `send <file>... [--text caption] [--outside-project] [--session s]` | Posts files with an optional caption to the session's channel, or a branch's thread. See the path rules below. |
 | `prime [--session s]` | Sends the current rules for Discord messages to a linked session again. Only Claude's one-line reply is posted. |
@@ -32,8 +32,9 @@ Messages reach Claude with a label in front, such as `[Discord #site · Ana (mem
 | `feedback list` / `feedback remove <channel id>` | Lists feedback channels, or stops treating one as such (the Discord channel stays). |
 | `ideas create [--name ideas]` | Makes the private `#ideas` channel for you and the bot. |
 | `project add <alias> <path>` / `project list` / `project remove <alias>` | Names a folder for `[tag]`s in `#ideas`. |
-| `task list` / `task retry <message id>` | Shows tasks, or queues a failed, closed or skipped one again. |
+| `task list` / `task retry <message id>` | Shows tasks, or queues a failed, closed, skipped or cancelled one again. A task whose thread was closed starts over in a new thread with a new session and branch. |
 | `ask "<question>"` / `task pr <url>` | Run by a task's own session: ask you a question in the task's thread, or record its pull request (it must be on the project's GitHub repository). |
+| `task done [--note "<text>"]` | Run by a task's own session when a message labelled `(owner)` in its thread asks for it: marks the task done and closes its thread once the session's turn is over, like `branch close`. Refused outside a task session. |
 | `cloud status` | Whether the routine's URL and token files are there, the cloud repositories, and whether the checker's configuration is up to date. Never prints the URL or the token. |
 | `cloud repo add\|remove\|list [<owner/name>]` | The repositories attached to the cloud routine. |
 | `cloud checker-config [--out path]` | Writes the checker's configuration, `checker/config.json` by default. Upload it as the `CHECKER_CONFIG` secret (see [SETUP.md](../SETUP.md#deploy-and-set-the-secrets)). |
@@ -55,8 +56,9 @@ Handled by the bridge, never given to Claude. They start with `/` or `!` and are
 | `/effort low\|medium\|high\|xhigh\|max` | owner | Changes the effort level. |
 | `cut off from claude` | owner | Cuts the project and all its branches off: nothing is delivered and nothing more is posted. |
 | `reconnect to claude`, `/reconnect` | owner | Turns it back on, from the channel or any of its threads. Nothing from the cut-off time is delivered or posted. |
-| `/close`, `close this thread` | owner | In a branch thread, closes that thread. |
-| `/close <thread name>` | owner | In the project channel, closes the named branch thread. The name is matched loosely against the thread's name and branch name; when nothing or more than one thread fits, the bot lists the open threads. `/close` alone in the channel shows how to use it. |
+| `/close`, `!close`, `close this thread`, `close the thread`, `close thread` | owner | In a branch thread or a task thread, closes that thread, whatever state the task is in. The phrases count only as the whole message (case ignored, trailing punctuation allowed). |
+| `/close <thread name>` | owner | In the project channel, closes the named branch or task thread. In `#ideas` and in project channels made by `#ideas`, it closes the named task thread there. The name is matched loosely against the thread's name and branch name; when nothing or more than one thread fits, the bot lists the open threads. `/close` alone in the channel shows how to use it. |
+| `/done [note]`, `!done [note]`, `mark this done`, `mark it done`, `mark as done`, `mark this successful`, `mark it successful`, `mark as successful` | owner | In a task thread, marks the task done (✅) and closes the thread. Text after `/done` is kept as a note and shown in the closing note. Anywhere else the bot replies that it only works in task threads. The phrases count only as the whole message. |
 | `/rename <new name>` | owner | In a thread that belongs to a session, renames that thread. Works in a closed thread too. |
 | `/rename <thread name> to <new name>` | owner | In the project channel, renames the named thread, matched like `/close`. The text before the first ` to ` is the thread; the rest is the new name. Without ` to `, or when nothing fits, the bot replies with usage and the project's threads. |
 
@@ -67,7 +69,7 @@ While a project is cut off, everything sent in its chats is ignored except the o
 
 ## Closing a thread
 
-Closing applies to branch threads only. Project channels, and task threads from `#ideas` and `#feedback` (cleaned up when their pull request merges), are not closed this way. A close from Discord happens at once; one from `branch close` waits until the session is free, so a session can close its own thread and finish its reply first. When a thread closes:
+Closing applies to branch threads and to task threads from `#ideas` and `#feedback`. Project channels are not closed. A close from Discord happens at once; one from `branch close` or `task done` waits until the session is free (at most 10 minutes), so a session can close its own thread and finish its reply first. When a thread closes:
 
 - A background session is stopped (`claude stop`) and its job record dropped. A session open in the desktop app or a terminal keeps running there and stops getting Discord messages.
 - The git branch is always kept. The worktree is removed with `git worktree remove` only when it has no uncommitted changes, no untracked files and no commits missing from every remote, and no other session works in it. Otherwise it stays.
@@ -75,7 +77,17 @@ Closing applies to branch threads only. Project channels, and task threads from 
 - The thread is archived and locked. Locking needs the bot's Manage Threads permission; without it the thread is only archived.
 - The record is marked closed (`closedAt`). Messages in the thread are ignored, nothing more is posted, and squares and progress messages still showing for it are removed. `list` shows it as closed.
 
-Sessions are told they may run `branch close` when the owner asks in the session itself or in a message labelled `(owner)`, and never for a `(member)`.
+A task thread closes the same way, and the task's state is settled with it:
+
+| Task before the close | After `/close` | After `/done` |
+| --- | --- | --- |
+| Done (✅) | Stays done. | Stays done; the note says it was already done. |
+| Pull request open | Keeps following the pull request: a merge gives ✅, a closed pull request 🚫. | Done (✅). The pull request stays open on GitHub and is not followed, so its merge or close changes nothing. The note gives its URL. |
+| Queued, working, waiting on a question, failed, or no pull request | Cancelled (🚫). Sweeps never start it again; `task retry` queues it. | Done (✅). |
+
+A task waiting on one of the bridge's questions (project, repository, trust) that already has a thread closes too; it has no session to stop. A done task records that the owner marked it (`markedDone`, with the note). Once a task's thread is closed, nothing more is posted in it: the merge watcher only updates the reactions and removes the thread link.
+
+Sessions are told they may run `branch close` when the owner asks in the session itself or in a message labelled `(owner)`, and never for a `(member)`. Task sessions get the same rule for `branch close` and `task done`, and are told never to run either on their own.
 
 ## Renaming a thread
 
@@ -156,11 +168,15 @@ The bridge remembers, for every linked channel and thread, the last message it h
 
 **Running.** Each task gets a thread (feedback: in the project's linked channel; ideas: see `ideaThreads`) and a new background session in auto mode on its own git worktree. The session commits, pushes a branch, opens a pull request and records it with `task pr`. It never merges. When unsure it asks you with `ask`, which mentions you in the thread; your answer there puts it back to work. A project without a GitHub repository gets a question in `#ideas`: reply `direct` (change the folder in place; done when the turn ends), `repo` (create a private repository and push, for a git folder with commits) or `skip`. A folder Claude Code has not been trusted in gets a question too: open a Claude session there once, then reply `retry`.
 
-**States** show on the source message: 🟨 queued, 🟦 working, ❓ question, 🇵 🇷 pull request open, ✅ merged or done, 🚫 closed or skipped, 🟥 failed, 📝 note. One task runs at a time (`taskConcurrency`), oldest first; a task waiting for an answer or with its pull request open does not hold the slot. Deleting the source message of a task that has not started (🟨, 📝, or ❓ before it has a thread) drops the task. A task that has started carries on.
+**Work that needs no pull request.** Some tasks finish without a pull request, for example when the change was outside the repository or nothing needed changing. The session is told not to end its turn silently then: it uses `ask` to say what it did and that no pull request is needed, so you can reply `/done` to mark the task done or `/close` to close it.
 
-**Retries.** A turn that ends with no pull request and no question gets one reminder, then the task fails. A launch failure is retried after 1 and 5 minutes, then fails. A session that stops mid-task is restarted twice, then the task fails. `task retry` starts a failed task again.
+**States** show on the source message: 🟨 queued, 🟦 working, ❓ question, 🇵 🇷 pull request open, ✅ merged or done (also when you marked it done), 🚫 pull request closed, skipped, or cancelled by closing its thread, 🟥 failed, 📝 note. One task runs at a time (`taskConcurrency`), oldest first; a task waiting for an answer or with its pull request open does not hold the slot. Deleting the source message of a task that has not started (🟨, 📝, or ❓ before it has a thread) drops the task. A task that has started carries on.
 
-**Catching up.** On start, reconnect and every 5 minutes, the bridge reads `#ideas` from where it left off and recent `#feedback` (up to `sweepMessages` messages or `sweepDays` days) for your 👍. A message with the bot's 🟦, 🇵, ✅, ❓, 🟥 or 🚫 is never started again, and neither is one with a ☁️, which belongs to the cloud. Open pull requests are checked every 10 minutes; after a merge the task's session, worktree and thread link are removed.
+**Retries.** A turn that ends with no pull request and no question gets one reminder, then the task fails. A turn that ends after the session ran `branch close` or `task done` is not counted. A launch failure is retried after 1 and 5 minutes, then fails. A session that stops mid-task is restarted twice, then the task fails. `task retry` starts a failed task again.
+
+**Catching up.** On start, reconnect and every 5 minutes, the bridge reads `#ideas` from where it left off and recent `#feedback` (up to `sweepMessages` messages or `sweepDays` days) for your 👍. A message with the bot's 🟦, 🇵, ✅, ❓, 🟥 or 🚫 is never started again, and neither is one with a ☁️, which belongs to the cloud. Open pull requests are checked every 10 minutes; after a merge the task's session, worktree and thread link are removed (for a closed thread, only the thread link, since the close already stopped the session).
+
+**What ends a task.** A merged pull request (✅), a pull request closed without merging (🚫), `/done` (✅), `/close` before the task is done and with no open pull request (🚫), `skip` (🚫), `direct` mode finishing its turn (✅), or a failure (🟥).
 
 **Cloud.** Your ☁️ on an idea that has not started hands it to the cloud checker. Before a task's first start the bridge shows 🟦 and then reads the message; when the checker's ☁️ is there and still there a few seconds later, the task is the cloud's. Pull requests from cloud runs carry the line `claude-discord-task: <channel id>/<message id>`; the bridge finds them in the cloud repositories every 10 minutes and follows them to their merge like its own. Chats in cloud mode get nothing delivered, and catch-up skips them except for your `/local`. See [cloud.md](cloud.md).
 

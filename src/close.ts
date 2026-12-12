@@ -1,4 +1,4 @@
-/** Closing a branch thread: which thread a name means, and what the closing note says. */
+/** Closing a branch or task thread: which thread a name means, and what the closing note says. */
 import { tokens } from './projects'
 import { HOST_LABEL, type Host } from './inbox'
 import type { SessionRecord } from './registry'
@@ -10,9 +10,10 @@ export const CLOSE_TIMEOUT_MS = 10 * 60_000
 
 export type ThreadChoice = { rec: SessionRecord; label: string }
 
-/** Open branch threads of a project. Task threads from #ideas and #feedback are not among them. */
-export function openThreads(project: string, records: SessionRecord[], isTask: (name: string) => boolean = () => false): SessionRecord[] {
-  return records.filter((r) => r.kind === 'thread' && r.parent === project && r.threadId && !r.closedAt && !isTask(r.name))
+/** Open threads of a project: its branch threads, and task threads under it or in its channel. */
+export function openThreads(project: string, records: SessionRecord[]): SessionRecord[] {
+  const channelId = records.find((r) => r.kind === 'project' && r.name === project)?.channelId
+  return records.filter((r) => r.kind === 'thread' && r.threadId && !r.closedAt && (r.parent === project || (!!channelId && r.channelId === channelId)))
 }
 
 /** The part of a thread record's name after "<project>--". */
@@ -42,10 +43,12 @@ export function matchThreads(name: string, choices: ThreadChoice[]): ThreadChoic
 }
 
 export function threadList(choices: ThreadChoice[]): string {
-  return choices.length ? `Open threads: ${choices.map((c) => c.label).join(', ')}.` : 'This project has no open branch threads.'
+  return choices.length ? `Open threads: ${choices.map((c) => c.label).join(', ')}.` : 'This project has no open threads.'
 }
 
-export const CLOSE_USAGE = 'To close a branch thread, send /close inside it, or /close <thread name> here.'
+export const CLOSE_USAGE = 'To close a thread, send /close inside it, or /close <thread name> here.'
+
+export const DONE_ONLY_IN_TASKS = '/done only works in task threads from #ideas or #feedback.'
 
 export const RENAME_USAGE = 'To rename a thread, send /rename <new name> inside it, or /rename <thread name> to <new name> here.'
 
@@ -64,7 +67,7 @@ export function renameFailure(r: Exclude<RenameResult, { ok: true }>): string {
 }
 
 /** The note posted in a thread as it closes. */
-export function closingNote(o: { rec: SessionRecord; tree: WorktreeState | null; host: Host; stopFailed?: boolean }): string {
+export function closingNote(o: { rec: SessionRecord; tree: WorktreeState | null; host: Host; stopFailed?: boolean; extra?: string[] }): string {
   const { tree } = o
   const lines = [tree ? `Closing this thread. The branch ${tree.branch} is kept.` : `Closing this thread (${o.rec.name}).`]
   if (tree?.removed) lines.push('Its worktree had nothing uncommitted or unpushed and was removed.')
@@ -73,5 +76,6 @@ export function closingNote(o: { rec: SessionRecord; tree: WorktreeState | null;
   else if (tree) lines.push(`The worktree at ${tree.path} was left in place.`)
   if (o.stopFailed) lines.push('Its background session did not stop; the owner can stop it on their computer.')
   else if (o.host === 'desktop' || o.host === 'terminal') lines.push(`Its session is still open in ${HOST_LABEL[o.host]} and no longer gets messages from Discord.`)
+  lines.push(...(o.extra ?? []))
   return lines.join(' ')
 }

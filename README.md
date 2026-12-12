@@ -35,7 +35,7 @@ The optional cloud part adds a small Cloudflare Worker that checks Discord every
 
 **Branch off.** Ask Claude in the channel to branch, for example "branch this into a thread and try the other approach". It opens a thread with its own Claude session in its own git worktree, and that session answers in the thread.
 
-**Close a thread.** Send `/close` or `close this thread` in the thread, or `/close <thread name>` in the project channel. The bot stops the thread's session, keeps its git branch, posts a short note and archives the thread. A worktree with uncommitted or unpushed work stays where it is, and the note says so.
+**Close a thread.** Send `/close`, `close this thread` or `close the thread` in a branch thread or a task thread, or `/close <thread name>` in the project channel. The bot stops the thread's session, keeps its git branch, posts a short note and archives the thread. A worktree with uncommitted or unpushed work stays where it is, and the note says so. A closed task is marked 🚫, unless it is done or has an open pull request, which it keeps following. Send `/done` instead to mark the task done (✅) and close its thread.
 
 **Rename a thread.** Send `/rename <new name>` in the thread, or `/rename <thread name> to <new name>` in the project channel, for example `/rename fix to closed-fix`. Only the Discord name changes. Closed threads can be renamed too and stay closed.
 
@@ -49,7 +49,8 @@ The optional cloud part adds a small Cloudflare Worker that checks Discord every
 | `/mode <mode>` | `auto`, `edits`, `ask` or `plan`. |
 | `cut off from claude` | Stops everything between the channel (and its threads) and Claude. |
 | `reconnect to claude` | Turns it back on. |
-| `/close`, `close this thread` | In a branch thread: closes it. In the channel, `/close <thread name>`. |
+| `/close`, `close this thread` | In a branch or task thread: closes it. In the channel, `/close <thread name>`. |
+| `/done [note]`, `mark it done` | In a task thread: marks the task done and closes the thread. |
 | `/rename <new name>` | Renames the thread it is sent in. In the channel, `/rename <thread name> to <new name>`. |
 | `/cloud` | Moves the work in this channel or thread to a cloud run. |
 | `/local` | Brings it back to the session on the Mac. |
@@ -71,8 +72,8 @@ Commands work with `!` as well as `/`. From your Mac, `claude-discord set model|
 | ❓ | | waiting for your answer |
 | 📝 | | kept as a note, nothing done |
 | 🇵 🇷 | | pull request open |
-| ✅ | | pull request merged (or a direct change done) |
-| 🚫 | | pull request closed, or the task skipped |
+| ✅ | | pull request merged, a direct change done, or marked done with `/done` |
+| 🚫 | | pull request closed, the task skipped, or its thread closed before it was done |
 
 Deleting a message that is still waiting (🟨) cancels it, and a queued idea or feedback task is dropped the same way. Deleting a message Claude is already working on (🟦) does not stop it.
 
@@ -89,7 +90,7 @@ A private channel for you and the bot, made with `claude-discord ideas create`. 
 
 The `[tag]` names the project folder and does not need to match exactly. Without a tag, the bot looks for a project's name in the message and asks you when it finds none or more than one. `(opus)`, `(sonnet)` or `(haiku)` picks the model; Sonnet is the default (the `taskModel` setting changes it). Add `(note)` or `(not yet)` to keep a message as a note that nothing acts on, and react 👍 to it later if you change your mind.
 
-Each idea becomes a task: a thread, its own Claude session on a new branch, and a pull request you review later. If anything is unclear (which project, what you meant, whether the project has a GitHub repository), the bot asks you in Discord with a mention, so you get a notification. Reply to its message to answer. Tasks run one at a time, oldest first.
+Each idea becomes a task: a thread, its own Claude session on a new branch, and a pull request you review later. If anything is unclear (which project, what you meant, whether the project has a GitHub repository), the bot asks you in Discord with a mention, so you get a notification. Reply to its message to answer. Tasks run one at a time, oldest first. When a task needs no pull request (say the change was outside the repository), the session tells you so in the thread, and you reply `/done` or `/close`.
 
 ## #feedback
 

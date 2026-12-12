@@ -18,6 +18,7 @@ export type TaskState =
   | 'done'
   | 'failed'
   | 'skipped'
+  | 'cancelled' // the owner closed the task's thread before it was done
   | 'cloud' // taken by a cloud run; the bridge leaves it alone
 
 export type Question = {
@@ -71,6 +72,12 @@ export type Task = {
   failure?: string
   /** A cloud run made the pull request; the bridge only follows it to its merge. */
   cloud?: boolean
+  /** When the task's thread was closed. Nothing more is posted in it. */
+  threadClosedAt?: string
+  /** Set by /done or `task done` before the thread closes: the close marks the task done. */
+  closeAs?: { done: true; note?: string }
+  /** The owner marked the task done, with the note given. */
+  markedDone?: { at: string; note?: string }
   createdAt: string
   updatedAt: string
 }
@@ -97,6 +104,7 @@ export function reactionsFor(state: TaskState): string[] {
     case 'failed':
       return ['🟥']
     case 'skipped':
+    case 'cancelled':
       return ['🚫']
     case 'cloud':
       return []

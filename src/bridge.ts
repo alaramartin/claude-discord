@@ -4,7 +4,7 @@ import { createActivity, SQUARE, type MessageRef } from './activity'
 import { turnSignal } from './turns'
 import { findLive, hostOf, inject as injectSocket, liveSessions, type LiveSession } from './inbox'
 import { NOT_OWNER, planControl, type ControlCommand } from './control'
-import { branchSlug, CLOSE_TIMEOUT_MS, CLOSE_USAGE, closingNote, matchThreads, openThreads, RENAME_USAGE, renameFailure, threadList, type ThreadChoice } from './close'
+import { branchSlug, CLOSE_TIMEOUT_MS, CLOSE_USAGE, closingNote, DONE_ONLY_IN_TASKS, matchThreads, openThreads, RENAME_USAGE, renameFailure, threadList, type ThreadChoice } from './close'
 import { cleanName, neutralise } from './label'
 import { chunk, MAX_CHUNK_LIMIT } from './format'
 import { route, isPaused, projectRecord } from './routing'
@@ -89,8 +89,10 @@ export type BridgeDeps = {
   deliveryTimeoutMs?: number
   /** Poll interval while waiting for a session to leave the "waiting" state, or for delivery. */
   pollMs?: number
-  /** Whether a record belongs to a task from #ideas or #feedback; those threads are not closed here. */
+  /** Whether a record belongs to a task from #ideas or #feedback. */
   isTask?: (name: string) => boolean
+  /** A task thread is closing: settle the task's state and return lines for the closing note. */
+  taskClosing?: (name: string) => string[]
   /** How long a requested close waits for the session to be free before it closes anyway. */
   closeTimeoutMs?: number
   /** /cloud and /local, and threads that run in the cloud without a record. */
@@ -424,6 +426,11 @@ export function createBridge(deps: BridgeDeps) {
     const session = registry.get(name)
     if (!session) return
     if (cmd.kind === 'close') return closeCommand(msg, cmd.name, session, ownerId)
+    if (cmd.kind === 'done') {
+      // The task engine handles the owner's /done in task threads before it gets here.
+      await chat.send(msg.chatId, msg.authorId === ownerId ? DONE_ONLY_IN_TASKS : NOT_OWNER)
+      return
+    }
     if (cmd.kind === 'rename') return renameCommand(msg, cmd.arg, session, ownerId)
     if (cmd.kind === 'cloud' || cmd.kind === 'local') {
       if (deps.cloud) return deps.cloud.command(msg, cmd.kind, session, ownerId)
@@ -475,19 +482,15 @@ export function createBridge(deps: BridgeDeps) {
     const project = projectRecord(session, records)
     const choices = async (): Promise<ThreadChoice[]> =>
       project
-        ? Promise.all(openThreads(project.name, records, isTask).map(async (rec) => ({ rec, label: await threadLabel(rec) })))
+        ? Promise.all(openThreads(project.name, records).map(async (rec) => ({ rec, label: await threadLabel(rec) })))
         : []
     if (!name) {
       if (session.kind === 'thread' && session.threadId === msg.chatId) {
-        if (isTask(session.name)) {
-          await chat.send(msg.chatId, 'This is a task thread from #ideas or #feedback. It is cleaned up when its pull request is merged.')
-          return
-        }
         await closeThread(session.name)
         return
       }
       if (msg.parentId) {
-        await chat.send(msg.chatId, 'Only branch threads started with claude-discord branch can be closed.')
+        await chat.send(msg.chatId, 'Only branch threads and task threads can be closed.')
         return
       }
       await chat.send(msg.chatId, `${CLOSE_USAGE} ${threadList(await choices())}`)
@@ -577,9 +580,10 @@ export function createBridge(deps: BridgeDeps) {
   const within = (path: string, dir: string) => path === dir || path.startsWith(dir.endsWith('/') ? dir : `${dir}/`)
 
   /**
-   * Close a branch thread: post what it leaves behind, stop its background session, keep its branch,
-   * remove its worktree only when nothing would be lost, archive and lock the thread, and mark the
-   * record closed so nothing more is delivered or posted for it. Returns false when there was nothing to close.
+   * Close a branch or task thread: post what it leaves behind, stop its background session, keep its
+   * branch, remove its worktree only when nothing would be lost, archive and lock the thread, and mark
+   * the record closed so nothing more is delivered or posted for it. A task thread also settles its
+   * task. Returns false when there was nothing to close.
    */
   async function closeThread(name: string): Promise<boolean> {
     if (closing.has(name)) return false
@@ -591,6 +595,14 @@ export function createBridge(deps: BridgeDeps) {
       const cur = tailers.get(name)
       if (cur && existsSync(cur.tailer.path)) await drain(rec, cur.tailer, registry.list())
       registry.update(name, { closedAt: new Date(now()).toISOString(), closeRequestedAt: undefined })
+      let extra: string[] = []
+      if (isTask(name)) {
+        try {
+          extra = deps.taskClosing?.(name) ?? []
+        } catch (err) {
+          log(`${name}: settling the task: ${err instanceof Error ? err.message : err}`)
+        }
+      }
       activity.forget(name)
       tailers.delete(name)
       replyChat.delete(name)
@@ -611,7 +623,7 @@ export function createBridge(deps: BridgeDeps) {
         registry.list().some((r) => r.name !== name && !r.closedAt && within(r.cwd, rec.cwd)) ||
         liveSessions(claudeHome, deps.isAlive).some((s) => !!s.cwd && within(s.cwd, rec.cwd) && !(stopped && s.pid === proc?.pid))
       const tree = await runner.closeWorktree(rec.cwd, stopped && !inUse).catch((err) => (log(`${name}: worktree: ${err instanceof Error ? err.message : err}`), null))
-      await chat.send(rec.threadId, closingNote({ rec, tree, host, stopFailed })).catch(() => {})
+      await chat.send(rec.threadId, closingNote({ rec, tree, host, stopFailed, extra })).catch(() => {})
       await chat.closeThread(rec.threadId).catch(() => {})
       log(`${name}: thread closed (session ${stopped ? 'stopped or not running' : `left in ${host}`}${tree ? `, worktree ${tree.removed ? 'removed' : 'kept'}, branch ${tree.branch} kept` : ''})`)
       return true

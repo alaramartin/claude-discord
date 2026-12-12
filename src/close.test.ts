@@ -4,7 +4,7 @@ import { join } from 'path'
 import { createBridge, type ChatMessage } from './bridge'
 import { runCli, type CliDeps } from './cli'
 import { createDiscordApi } from './discord-api'
-import { matchThreads } from './close'
+import { DONE_ONLY_IN_TASKS, matchThreads } from './close'
 import { NOT_OWNER, parseControl } from './control'
 import { openRegistry, type Registry } from './registry'
 import type { RenameResult } from './discord-api'
@@ -78,6 +78,17 @@ describe('parsing', () => {
     expect(parseControl('Close this thread.')).toEqual({ kind: 'close' })
     expect(parseControl('/close docs pass')).toEqual({ kind: 'close', name: 'docs pass' })
     expect(parseControl('please close this thread when you are done')).toBeNull()
+    expect(parseControl('close the thread')).toEqual({ kind: 'close' })
+    expect(parseControl('Close thread!')).toEqual({ kind: 'close' })
+    expect(parseControl('close the thread when you can')).toBeNull()
+  })
+
+  test('/done, !done with a note, and the done phrases', () => {
+    expect(parseControl('/done')).toEqual({ kind: 'done' })
+    expect(parseControl('!DONE no PR needed')).toEqual({ kind: 'done', note: 'no PR needed' })
+    for (const p of ['mark this done', 'Mark it done.', 'mark as done', 'mark this successful', 'mark it successful!', 'MARK AS SUCCESSFUL']) expect(parseControl(p)).toEqual({ kind: 'done' })
+    expect(parseControl('mark this done please')).toBeNull()
+    expect(parseControl('can you mark it done')).toBeNull()
     expect(parseControl('/rename fix to closed-fix')).toEqual({ kind: 'rename', arg: 'fix to closed-fix' })
   })
 
@@ -146,12 +157,32 @@ describe('closing from Discord', () => {
     expect(t.closedThreads).toEqual([])
   })
 
-  test('task threads are left alone', async () => {
-    const t = setup({ isTask: (n) => n === 'proj--fix' })
-    await t.bridge.handleMessage(msg({}))
+  test('a task thread closes the same way, with the lines the task adds to the note', async () => {
+    const settled: string[] = []
+    const { chat, posted, closedThreads } = fakeChat({ C1: 'proj', T1: 'fix' })
+    const { runner, calls } = fakeRunner({ closeWorktree: (_cwd, remove) => ({ ...clean, removed: remove }) })
+    home.live({ pid: 5151, sessionId: TSID, cwd: TREE, name: 'proj--fix', kind: 'bg', status: 'idle', jobId: 'feed0001', messagingSocketPath: '/tmp/none.sock' })
+    const bridge = createBridge({
+      registry: reg, claudeHome: home.root, runner, chat, isAlive: () => true, pollMs: 5, settleMs: 0,
+      isTask: (n) => n === 'proj--fix',
+      taskClosing: (n) => (settled.push(n), ['The owner closed this task.']),
+    })
+    await bridge.handleMessage(msg({}))
+    await bridge.idle()
+    expect(settled).toEqual(['proj--fix'])
+    expect(calls.map((c) => c.fn)).toEqual(['stop', 'closeWorktree'])
+    expect(closedThreads).toEqual(['T1'])
+    expect(posted[0].text).toEndWith('The owner closed this task.')
+  })
+
+  test('/done outside a task thread says where it works; a member is refused', async () => {
+    const t = setup()
+    await t.bridge.handleMessage(msg({ content: '/done' }))
+    await t.bridge.handleMessage(msg({ chatId: 'C1', parentId: null, content: 'mark it done' }))
+    await t.bridge.handleMessage(msg({ authorId: 'M1', authorName: 'Ana', content: '/done' }))
     await t.bridge.idle()
+    expect(t.posted.map((p) => p.text)).toEqual([DONE_ONLY_IN_TASKS, DONE_ONLY_IN_TASKS, NOT_OWNER])
     expect(t.closedThreads).toEqual([])
-    expect(t.posted[0].text).toContain('task thread')
   })
 
   test('a dirty worktree is kept, and the note says where', async () => {
@@ -249,7 +280,7 @@ describe('closing from the CLI', () => {
     expect(await c.run('branch', 'close', 'docs')).toBe(0)
     expect(reg.get('proj--docs-pass')!.closeRequestedAt).toBeTruthy()
     expect(await c.run('branch', 'close', 'proj')).toBe(1)
-    expect(c.lines.at(-1)).toContain('not a branch thread')
+    expect(c.lines.at(-1)).toContain('not a thread')
     expect(await c.run('branch', 'close', 'banana')).toBe(1)
     expect(c.lines.at(-1)).toContain('Threads: proj--docs-pass, proj--fix')
   })

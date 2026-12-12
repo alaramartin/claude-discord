@@ -70,7 +70,7 @@ const USAGE = `usage: claude-discord <command>
   link [--session <id>] [--name n] [--channel-name n] [--channel <id>] [--invite handle]... [--history n]
   unlink <name>
   branch <name> [--session s] [--from-message id] [--task text] [--model m] [--effort e] [--mode auto|edits|ask|plan] [--adopt <session id>]
-  branch close [<name>]                     close a branch thread (inside a branch session, its own)
+  branch close [<name>]                     close a branch or task thread (inside a thread session, its own)
   branch rename [<name>] <new name>         rename a thread on Discord (inside a branch session, its own)
   send <file>... [--text caption] [--outside-project] [--session s]
                                             post images or files to the session's channel or thread
@@ -85,6 +85,7 @@ const USAGE = `usage: claude-discord <command>
   project add <alias> <path> | project list | project remove <alias>
   ask "<question>"                          (inside a task session) ask the owner in the task's thread
   task pr <url> | task list | task retry <message id>
+  task done [--note "<text>"]               (inside a task session, on the owner's word) mark it done and close its thread
   cloud status                              routine files, cloud repositories, checker configuration
   cloud repo add|remove|list [<owner/name>] repositories attached to the cloud routine
   cloud checker-config [--out path]         write the cloud checker's configuration
@@ -455,6 +456,18 @@ async function task(p: Parsed, sub: string | undefined, arg: string | undefined,
     })
     return void deps.out(`Recorded the pull request ${arg}. The owner reviews it later; nothing else to do.`)
   }
+  if (sub === 'done') {
+    const { store, t } = taskHere(p, deps, reg)
+    const rec = t.record ? reg.get(t.record) : null
+    if (!rec || !rec.threadId) fail('this task has no thread to close')
+    if (rec!.closedAt) fail(`the thread of ${rec!.name} is already closed`)
+    const note = flag(p, 'note')?.trim()
+    store.update(t.id, (x) => (x.closeAs = { done: true, ...(note ? { note: note.slice(0, 1000) } : {}) }))
+    reg.update(rec!.name, { closeRequestedAt: (deps.now?.() ?? new Date()).toISOString() })
+    return void deps.out(
+      `The task is marked done and its thread closes when this turn ends: the bridge then stops this session${t.mode === 'pr' ? ', keeps its branch' : ''} and archives the thread. End your turn now with one short line.`,
+    )
+  }
   const store = openTasks(deps.home)
   if (sub === 'list') {
     const all = store.list()
@@ -467,9 +480,13 @@ async function task(p: Parsed, sub: string | undefined, arg: string | undefined,
     if (!arg) fail('usage: claude-discord task retry <message id>')
     const t = store.get(arg!)
     if (!t) fail(`no task for message ${arg}`)
-    if (!['failed', 'closed', 'skipped'].includes(t!.state)) fail(`task ${arg} is ${t!.state}, not failed, closed or skipped`)
+    if (!['failed', 'closed', 'skipped', 'cancelled'].includes(t!.state)) fail(`task ${arg} is ${t!.state}, not failed, closed, skipped or cancelled`)
     if (!t!.project) fail(`task ${arg} has no project yet; post the idea again with a [tag]`)
     store.update(arg!, (x) => {
+      if (x.threadClosedAt) {
+        // Its thread is archived and locked: start over with a new thread, session and branch.
+        for (const k of ['threadId', 'threadChannel', 'threadClosedAt', 'record', 'branch', 'sessionId', 'jobId', 'question', 'closeAs'] as const) delete x[k]
+      }
       x.state = 'queued'
       x.attempts = 0
       x.nudged = false
@@ -479,7 +496,7 @@ async function task(p: Parsed, sub: string | undefined, arg: string | undefined,
     })
     return void deps.out(`Task ${arg} is queued again.`)
   }
-  fail('usage: claude-discord task pr|list|retry')
+  fail('usage: claude-discord task pr|done|list|retry')
 }
 
 async function unlink(name: string | undefined, deps: CliDeps, reg: Registry): Promise<void> {
@@ -508,28 +525,30 @@ async function branch(p: Parsed, name: string | undefined, deps: CliDeps, reg: R
 }
 
 /**
- * Ask the bridge to close a branch thread. It closes it once the session is free, so this works from
- * inside the very session being closed.
+ * Ask the bridge to close a branch or task thread. It closes it once the session is free, so this works
+ * from inside the very session being closed.
  */
 async function branchClose(p: Parsed, name: string | undefined, deps: CliDeps, reg: Registry): Promise<void> {
   const key = flag(p, 'session') ?? deps.env.CLAUDE_CODE_SESSION_ID
   const here = key ? findRecord(reg, key) : null
-  const tasks = openTasks(deps.home).list()
-  const isTask = (n: string) => tasks.some((t) => t.record === n)
   let rec: SessionRecord | null = null
   if (!name) {
-    if (!here) fail('usage: claude-discord branch close <name>, or run it inside a branch session to close its own thread')
+    if (!here) fail('usage: claude-discord branch close <name>, or run it inside a branch or task session to close its own thread')
     rec = here
   } else {
-    rec = threadByName(reg, here, name!, (pr, records) => openThreads(pr, records, isTask), 'open branch thread')
+    rec = threadByName(reg, here, name!, openThreads, 'open thread')
   }
-  if (rec!.kind !== 'thread' || !rec!.threadId) fail(`${rec!.name} is a project channel, not a branch thread; only branch threads can be closed`)
+  if (rec!.kind !== 'thread' || !rec!.threadId) fail(`${rec!.name} is a project channel, not a thread; only branch and task threads can be closed`)
   if (rec!.closedAt) fail(`the thread of ${rec!.name} is already closed`)
-  if (isTask(rec!.name)) fail(`${rec!.name} is a task from #ideas or #feedback; it is cleaned up when its pull request is merged`)
   reg.update(rec!.name, { closeRequestedAt: (deps.now?.() ?? new Date()).toISOString() })
   const minutes = Math.round(CLOSE_TIMEOUT_MS / 60_000)
+  const task = openTasks(deps.home).list().find((t) => t.record === rec!.name)
   if (here && here.name === rec!.name) {
-    deps.out(`The thread of ${rec!.name} closes when this turn ends: the bridge then stops this session, keeps its branch and archives the thread. End your turn now with a short goodbye.`)
+    deps.out(
+      task
+        ? `The thread of ${rec!.name} closes when this turn ends: the bridge then stops this session${task.mode === 'pr' ? ', keeps its branch' : ''} and archives the thread. The task ends as closed unless it is done or has an open pull request. End your turn now with a short goodbye.`
+        : `The thread of ${rec!.name} closes when this turn ends: the bridge then stops this session, keeps its branch and archives the thread. End your turn now with a short goodbye.`,
+    )
   } else {
     deps.out(`The thread of ${rec!.name} closes once its session is free (at most ${minutes} minutes). Its branch is kept.`)
   }

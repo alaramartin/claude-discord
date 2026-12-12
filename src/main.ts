@@ -52,6 +52,7 @@ async function runBridge(token: string): Promise<void> {
     log,
     onTurnEnd: (s) => engine?.onTurnEnd(s),
     isTask: (name) => tasks.list().some((t) => t.record === name),
+    taskClosing: (name) => engine?.closingTask(name) ?? [],
     cloud: {
       command: (msg, kind, rec, ownerId) => cloud!.command(msg, kind, rec, ownerId),
       isCloudThread: (id) => cloud!.isCloudThread(id),

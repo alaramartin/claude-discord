@@ -14,6 +14,8 @@ export type ControlCommand =
   | { kind: 'effort-invalid'; raw: string }
   | { kind: 'status' }
   | { kind: 'close'; name?: string }
+  /** Mark a task done and close its thread; the text after /done is a note. */
+  | { kind: 'done'; note?: string }
   /** Everything after /rename; what it means depends on where it was sent. */
   | { kind: 'rename'; arg: string }
   /** Move the chat's work to a cloud run, or bring it back. */
@@ -40,7 +42,8 @@ export function parseModeWord(word: string): PermissionMode | 'bypass' | null {
 
 const CUTOFF_RE = /^[/!]?\s*cut\s+off\s+from\s+claude[\s.!?]*$/i
 const RECONNECT_RE = /^(?:[/!]?\s*reconnect\s+to\s+claude[\s.!?]*|[/!]reconnect)$/i
-const CLOSE_RE = /^[/!]?\s*close\s+this\s+thread[\s.!?]*$/i
+const CLOSE_RE = /^(?:[/!]?\s*close\s+this\s+thread|close\s+(?:the\s+)?thread)[\s.!?]*$/i
+const DONE_RE = /^mark\s+(?:this|it|as)\s+(?:done|successful)[\s.!?]*$/i
 
 /** Parse a whole message. Returns null for ordinary chat. */
 export function parseControl(content: string): ControlCommand | null {
@@ -48,8 +51,9 @@ export function parseControl(content: string): ControlCommand | null {
   if (CUTOFF_RE.test(text)) return { kind: 'cutoff' }
   if (RECONNECT_RE.test(text)) return { kind: 'reconnect' }
   if (CLOSE_RE.test(text)) return { kind: 'close' }
+  if (DONE_RE.test(text)) return { kind: 'done' }
 
-  const m = /^[/!](mode|model|effort|status|close|rename|cloud|local)(?:\s+([\s\S]*))?$/i.exec(text)
+  const m = /^[/!](mode|model|effort|status|close|done|rename|cloud|local)(?:\s+([\s\S]*))?$/i.exec(text)
   if (!m) return null
   const cmd = m[1].toLowerCase()
   const arg = (m[2] ?? '').trim()
@@ -59,6 +63,8 @@ export function parseControl(content: string): ControlCommand | null {
       return arg ? null : { kind: 'status' }
     case 'close':
       return arg ? { kind: 'close', name: arg } : { kind: 'close' }
+    case 'done':
+      return arg ? { kind: 'done', note: arg } : { kind: 'done' }
     case 'rename':
       return { kind: 'rename', arg }
     case 'cloud':
@@ -190,10 +196,11 @@ export function planControl(
       return { reply: lines.join('\n') }
     }
     case 'close':
+    case 'done':
     case 'rename':
     case 'cloud':
     case 'local':
-      // The bridge handles these itself (closeCommand, renameCommand and the cloud module).
+      // The bridge handles these itself (closeCommand, doneCommand, renameCommand and the cloud module).
       return {}
     case 'mode-bypass':
       return { reply: BYPASS_REFUSED }

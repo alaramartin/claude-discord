@@ -80,7 +80,7 @@ function setup(opts: { cloudPrs?: Record<string, { url: string; state: PrState['
       chat,
       runner,
       github,
-      bridge: { tell: (name, text) => void told.push({ name, text }), live: () => (opts.live === false ? null : ({ pid: 1, sessionId: 's' } as any)) },
+      bridge: { tell: (name, text) => void told.push({ name, text }), live: () => (opts.live === false ? null : ({ pid: 1, sessionId: 's' } as any)), closeThread: async () => false },
       log: () => {},
       now: () => clock,
       candidates: () => [
