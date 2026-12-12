@@ -35,6 +35,7 @@ export function ownReactions(rest: Pick<REST, 'put' | 'delete'>) {
 }
 
 export type ReactionEvent = { channelId: string; messageId: string; emoji: string; userId: string }
+export type DeletedMessage = { channelId: string; messageId: string }
 
 /**
  * discord.js gateway connection: the ChatPort the bridge posts through, plus incoming messages and
@@ -43,11 +44,11 @@ export type ReactionEvent = { channelId: string; messageId: string; emoji: strin
 export function createDiscordPort(
   onMessage: (m: ChatMessage) => void,
   log: (line: string) => void,
-  events: { onReaction?: (r: ReactionEvent) => void; onConnected?: () => void } = {},
+  events: { onReaction?: (r: ReactionEvent) => void; onDelete?: (deleted: DeletedMessage[]) => void; onConnected?: () => void } = {},
 ) {
   const client = new Client({
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildMessageReactions],
-    // Reactions on messages from before the bot started arrive as partials.
+    // Reactions on, and deletions of, messages from before the bot started arrive as partials.
     partials: [Partials.Message, Partials.Channel, Partials.Reaction, Partials.User],
   })
   const names = new Map<string, string>()
@@ -139,6 +140,9 @@ export function createDiscordPort(
     const emoji = reaction.emoji.id ? `${reaction.emoji.name}:${reaction.emoji.id}` : (reaction.emoji.name ?? '')
     events.onReaction?.({ channelId: reaction.message.channelId, messageId: reaction.message.id, emoji, userId: user.id })
   })
+  // Only the ids are used: a deleted message that was never cached arrives as a partial.
+  client.on('messageDelete', (msg) => events.onDelete?.([{ channelId: msg.channelId, messageId: msg.id }]))
+  client.on('messageDeleteBulk', (messages, channel) => events.onDelete?.([...messages.keys()].map((id) => ({ channelId: channel.id, messageId: id }))))
   client.on('clientReady', (c) => {
     log(`connected to Discord as ${c.user.tag}`)
     events.onConnected?.()

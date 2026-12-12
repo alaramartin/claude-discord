@@ -104,6 +104,20 @@ async function runBridge(token: string): Promise<void> {
     log,
     {
       onReaction: (r) => void engine!.onReaction(r).catch((err) => log(`reaction on ${r.messageId}: ${err}`)),
+      onDelete: (deleted) => {
+        const refs = deleted.map((d) => ({ chatId: d.channelId, messageId: d.messageId }))
+        for (const [what, f] of [
+          ['bridge', () => bridge.messagesDeleted(refs)],
+          ['catch-up', () => catchUp.messagesDeleted(refs)],
+          ['tasks', () => engine!.messagesDeleted(refs)],
+        ] as const) {
+          try {
+            f()
+          } catch (err) {
+            log(`deleted messages (${what}): ${err}`)
+          }
+        }
+      },
       onConnected: () => {
         engine!.sweepSoon()
         catchUp.sweepSoon()

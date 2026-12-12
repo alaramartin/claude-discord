@@ -50,6 +50,11 @@ export function fakeChat(names: Record<string, string> = {}, opts: { failReactio
   const closedThreads: string[] = []
   /** Thread renames asked for, in order. */
   const renames: { threadId: string; name: string; closed: boolean }[] = []
+  /** Messages people deleted: reaction calls on them fail as Discord's do. */
+  const removed = new Set<string>()
+  const gone = (messageId: string) => {
+    if (removed.has(messageId)) throw new Error('Unknown Message')
+  }
   let n = 0
   const chat: ChatPort = {
     async send(chatId, text) {
@@ -72,11 +77,13 @@ export function fakeChat(names: Record<string, string> = {}, opts: { failReactio
     },
     async react(_chatId, messageId, emoji) {
       reactionLog.push(`${messageId} +${emoji}`)
+      gone(messageId)
       if (opts.failReactions) throw new Error('Missing Permissions')
       reactions.set(messageId, [...(reactions.get(messageId) ?? []).filter((e) => e !== emoji), emoji])
     },
     async unreact(_chatId, messageId, emoji) {
       reactionLog.push(`${messageId} -${emoji}`)
+      gone(messageId)
       if (opts.failReactions) throw new Error('Missing Permissions')
       reactions.set(messageId, (reactions.get(messageId) ?? []).filter((e) => e !== emoji))
     },
@@ -97,7 +104,13 @@ export function fakeChat(names: Record<string, string> = {}, opts: { failReactio
       return r
     },
   }
-  return { chat, posted, messages, reactions, reactionLog, closedThreads, renames }
+  /** Someone deletes a message in Discord. Returns the event's ids, to hand to the bridge. */
+  const deleteMessage = (chatId: string, messageId: string) => {
+    removed.add(messageId)
+    reactions.delete(messageId)
+    return { chatId, messageId }
+  }
+  return { chat, posted, messages, reactions, reactionLog, closedThreads, renames, deleteMessage }
 }
 
 export function fakeRunner(

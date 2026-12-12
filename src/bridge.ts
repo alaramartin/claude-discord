@@ -231,6 +231,67 @@ export function createBridge(deps: BridgeDeps) {
     return next
   }
 
+  /** Discord messages with a delivery in a queue, by message id, with how many deliveries each has. */
+  const queued = new Map<string, number>()
+  /** Queued messages that were deleted in Discord. Each id goes when its delivery finishes. */
+  const cancelled = new Set<string>()
+  /** Deletions of messages not queued yet (still being read), kept for a short while. */
+  const recentlyDeleted = new Map<string, number>()
+  const RECENT_DELETE_MS = 60_000
+  const RECENT_DELETE_MAX = 1000
+
+  /** Queue a Discord message for its session. A deletion before it is handed to Claude cancels it. */
+  function queueMessage(name: string, chatId: string, text: string, ref: MessageRef): void {
+    queued.set(ref.messageId, (queued.get(ref.messageId) ?? 0) + 1)
+    void enqueue(name, async () => {
+      try {
+        await deliver(name, chatId, text, ref)
+      } finally {
+        const left = (queued.get(ref.messageId) ?? 1) - 1
+        if (left > 0) queued.set(ref.messageId, left)
+        else {
+          queued.delete(ref.messageId)
+          cancelled.delete(ref.messageId)
+        }
+      }
+    })
+  }
+
+  /**
+   * Discord messages were deleted (by anyone). One still waiting for its turn is dropped before it
+   * reaches Claude; one Claude already has carries on.
+   */
+  function messagesDeleted(refs: MessageRef[]): void {
+    const t = now()
+    for (const ref of refs) {
+      if (queued.has(ref.messageId)) {
+        cancelled.add(ref.messageId)
+        continue
+      }
+      recentlyDeleted.set(ref.messageId, t)
+    }
+    for (const [id, at] of recentlyDeleted) {
+      if (t - at < RECENT_DELETE_MS && recentlyDeleted.size <= RECENT_DELETE_MAX) break
+      recentlyDeleted.delete(id)
+    }
+  }
+
+  /** Whether a message was deleted in the last moment, before it reached a queue. */
+  function justDeleted(messageId: string): boolean {
+    const at = recentlyDeleted.get(messageId)
+    if (at === undefined) return false
+    recentlyDeleted.delete(messageId)
+    return now() - at < RECENT_DELETE_MS
+  }
+
+  /** A waiting message that was deleted in Discord: forget it without a word or a reaction. */
+  function dropIfDeleted(name: string, ref: MessageRef | undefined): boolean {
+    if (!ref || !cancelled.has(ref.messageId)) return false
+    activity.drop(name, ref)
+    log(`${name}: message ${ref.messageId} was deleted in Discord before its turn; dropped`)
+    return true
+  }
+
   /** True while the session can take a new message: no turn in progress and, when it runs, idle. */
   function free(rec: SessionRecord, proc: LiveSession | null): boolean {
     return sessionFree({
@@ -291,9 +352,11 @@ export function createBridge(deps: BridgeDeps) {
         if (ref) activity.mark(name, ref, null)
         return
       }
+      if (dropIfDeleted(name, ref)) return
       let proc = live(rec)
       while (!free(rec, proc)) {
         await sleep(pollMs * 5)
+        if (dropIfDeleted(name, ref)) return
         rec = registry.get(name)
         if (!rec || rec.closedAt || isPaused(rec, registry.list())) {
           if (ref) activity.mark(name, ref, null)
@@ -301,6 +364,8 @@ export function createBridge(deps: BridgeDeps) {
         }
         proc = live(rec)
       }
+      // Nothing waits between this check and the hand-over below.
+      if (dropIfDeleted(name, ref)) return
       replyChat.set(name, chatId)
 
       if (!proc) {
@@ -595,9 +660,13 @@ export function createBridge(deps: BridgeDeps) {
       content: msg.content,
       attachments: msg.attachments,
     })
+    if (justDeleted(msg.id)) {
+      log(`${r.deliverTo}: message ${msg.id} was deleted in Discord before its turn; dropped`)
+      return
+    }
     const ref = { chatId: msg.chatId, messageId: msg.id }
     activity.hold(r.deliverTo, ref, text)
-    void enqueue(r.deliverTo, () => deliver(r.deliverTo, msg.chatId, text, ref))
+    queueMessage(r.deliverTo, msg.chatId, text, ref)
   }
 
   /**
@@ -727,7 +796,7 @@ export function createBridge(deps: BridgeDeps) {
         if (!settled.has(rec.name)) {
           settled.add(rec.name)
           for (const m of activity.settle(rec.name, readEntries(cur.tailer.path), mainChat(rec))) {
-            void enqueue(rec.name, () => deliver(rec.name, m.ref.chatId, m.text, m.ref))
+            queueMessage(rec.name, m.ref.chatId, m.text, m.ref)
           }
         }
         await drain(rec, cur.tailer, records)
@@ -773,7 +842,7 @@ export function createBridge(deps: BridgeDeps) {
     void enqueue(name, () => deliver(name, rec.threadId ?? rec.channelId!, text))
   }
 
-  return { handleMessage, poll, idle, tell, closeThread, live: (r: SessionRecord) => live(r), turnOpen: (name: string) => !!activity.current(name) }
+  return { handleMessage, messagesDeleted, poll, idle, tell, closeThread, live: (r: SessionRecord) => live(r), turnOpen: (name: string) => !!activity.current(name) }
 }
 
 export type Bridge = ReturnType<typeof createBridge>

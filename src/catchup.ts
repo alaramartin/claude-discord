@@ -87,6 +87,8 @@ export type Waiting = {
   /** The bot's question about it, and its number in that question's list. */
   questionId?: string
   n?: number
+  /** Deleted in Discord: an answer covers it, but it is never delivered. Its number stays taken. */
+  deleted?: boolean
 }
 
 /** The people a question mentions: each author once, so they know it is waiting, and the owner, who decides. */
@@ -159,6 +161,28 @@ export function createCatchUp(deps: CatchUpDeps) {
   let lastSweep = -Infinity
   let sweeping = false
   const fail = (what: string) => (err: unknown) => log(`catch-up: ${what}: ${err instanceof Error ? err.message : err}`)
+  /**
+   * Messages deleted in Discord lately, by id, with when. A sweep that read the state before a deletion
+   * saves it afterwards; this keeps such a save from bringing a deleted message back.
+   */
+  const gone = new Map<string, number>()
+  const GONE_KEEP_MS = 10 * 60_000
+  const GONE_MAX = 5000
+
+  /**
+   * Mark deleted waiting messages, then drop a question's messages once all of them are deleted (the
+   * question is then closed, and a yes or no in that chat is ordinary chat again). Numbers never shift,
+   * so an answer by number cannot reach another message.
+   */
+  function tidy(s: State): void {
+    for (const w of s.waiting) if (gone.has(w.id)) w.deleted = true
+    const open = new Set(s.waiting.filter((w) => !w.deleted).map((w) => w.questionId ?? `none ${w.id}`))
+    s.waiting = s.waiting.filter((w) => !w.deleted || (w.questionId !== undefined && open.has(w.questionId)))
+  }
+  const save = (s: State) => {
+    tidy(s)
+    store.save(s)
+  }
 
   /** Linked chats: project channels, threads with records, and given active threads of linked channels. */
   function chats(records: SessionRecord[], active: { id: string; parentId: string }[]): Chat[] {
@@ -218,8 +242,9 @@ export function createCatchUp(deps: CatchUpDeps) {
     const allowed = asked.filter((w) => !parsed.picks || parsed.picks.includes(w.n ?? 0))
     if (!allowed.length) return false
     s.waiting = s.waiting.filter((w) => !allowed.includes(w))
-    store.save(s)
+    save(s)
     for (const w of allowed) {
+      if (w.deleted || gone.has(w.id)) continue
       await chat.unreact(w.chatId, w.id, PAUSED_MARK).catch(fail(`removing ${PAUSED_MARK} from ${w.id}`))
       if (parsed.yes) {
         const note = `(sent ${formatWhen(w.timestamp)}, while the laptop was unreachable; it may be out of date) `
@@ -228,7 +253,8 @@ export function createCatchUp(deps: CatchUpDeps) {
         await chat.react(w.chatId, w.id, SKIPPED_MARK).catch(fail(`${SKIPPED_MARK} on ${w.id}`))
       }
     }
-    log(`catch-up: the owner answered ${parsed.yes ? 'yes' : 'no'} for ${allowed.length} message(s) in ${m.chatId}`)
+    const deleted = allowed.filter((w) => w.deleted || gone.has(w.id)).length
+    log(`catch-up: the owner answered ${parsed.yes ? 'yes' : 'no'} for ${allowed.length} message(s) in ${m.chatId}${deleted ? ` (${deleted} deleted, skipped)` : ''}`)
     return true
   }
 
@@ -246,7 +272,7 @@ export function createCatchUp(deps: CatchUpDeps) {
     const s = store.load()
     if (swept.has(m.chatId)) {
       advance(s, m.chatId, m.id)
-      store.save(s)
+      save(s)
     }
     if (m.authorIsBot || m.isSystem) return false
     return answer(m, s, config)
@@ -287,7 +313,7 @@ export function createCatchUp(deps: CatchUpDeps) {
         swept.add(c.chatId)
       }
       s.initialized = true
-      store.save(s)
+      save(s)
       return
     }
     const askAfterMs = (config.catchUpAskAfterMinutes ?? DEFAULT_ASK_AFTER_MINUTES) * 60_000
@@ -357,9 +383,11 @@ export function createCatchUp(deps: CatchUpDeps) {
         const m = fresh[k].m
         switch (actions[k]) {
           case 'pass':
+            if (gone.has(m.id)) break
             await deps.deliver(m).catch(fail(`delivering ${m.id}`))
             break
           case 'ask':
+            if (gone.has(m.id)) break
             asked.push({ id: m.id, chatId: m.chatId, parentId: m.parentId, authorId: m.authorId, authorName: m.authorName, content: m.content, attachments: m.attachments, timestamp: new Date(fresh[k].ts).toISOString() })
             await chat.react(m.chatId, m.id, PAUSED_MARK).catch(fail(`${PAUSED_MARK} on ${m.id}`))
             break
@@ -381,9 +409,9 @@ export function createCatchUp(deps: CatchUpDeps) {
         s.waiting.push(...items)
       }
       for (const c of group) swept.add(c.chatId)
-      store.save(s)
+      save(s)
     }
-    store.save(s)
+    save(s)
   }
 
   /** Called often by the bridge loop; sweeps when asked to and every few minutes. */
@@ -402,8 +430,24 @@ export function createCatchUp(deps: CatchUpDeps) {
     }
   }
 
+  /** Messages deleted in Discord: a held one is never delivered by a later yes. */
+  function messagesDeleted(refs: { chatId: string; messageId: string }[]): void {
+    const t = now()
+    for (const r of refs) gone.set(r.messageId, t)
+    for (const [id, at] of gone) {
+      if (t - at < GONE_KEEP_MS && gone.size <= GONE_MAX) break
+      gone.delete(id)
+    }
+    const s = store.load()
+    const hit = s.waiting.filter((w) => gone.has(w.id) && !w.deleted)
+    if (!hit.length) return
+    save(s)
+    log(`catch-up: ${hit.length} held message(s) deleted in Discord; they will not be delivered`)
+  }
+
   return {
     onLive,
+    messagesDeleted,
     tick,
     sweep,
     /** Read missed messages on the next tick (connected or reconnected). */

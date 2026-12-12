@@ -51,7 +51,9 @@ function setup(opts: { live?: boolean; status?: string; inject?: InjectMode; fai
   const injected: { id: string; text: string }[] = []
   let folds = opts.inject === 'fold-once' ? 1 : 0
   let clock = Date.now()
+  const logs: string[] = []
   const bridge = createBridge({
+    log: (line) => void logs.push(line),
     registry: reg,
     claudeHome: home.root,
     runner,
@@ -88,7 +90,7 @@ function setup(opts: { live?: boolean; status?: string; inject?: InjectMode; fai
       await new Promise((r) => setTimeout(r, 15))
     }
   }
-  return { bridge, ...fake, calls, injected, advance, settle, tick, setStatus, at: () => clock }
+  return { bridge, ...fake, calls, injected, logs, advance, settle, tick, setStatus, at: () => clock }
 }
 
 describe('status reactions and one message at a time', () => {
@@ -289,6 +291,112 @@ describe('status reactions and one message at a time', () => {
     await t.tick()
     expect(t.injected.map((i) => i.text)).toEqual(['[Discord #proj · Owen (owner)] c', '[Discord #proj · Owen (owner)] d'])
     expect(t.reactions.get('old3')).toEqual([G_])
+  })
+})
+
+describe('deleting a Discord message', () => {
+  /** A live session in the middle of a turn the owner typed. */
+  async function busy() {
+    const t = setup({ live: true, status: 'busy' })
+    await t.bridge.poll()
+    home.append(SID, [entry.prompt('long local job')])
+    await t.bridge.poll()
+    return t
+  }
+  const finishTurn = (t: ReturnType<typeof setup>, text: string) => {
+    home.append(SID, [entry.reply(text), entry.turnEnd()])
+    t.setStatus('idle')
+  }
+
+  test('a waiting message that is deleted is never delivered, and the next one is', async () => {
+    const t = await busy()
+    const gone = msg({ content: 'never mind this' })
+    const next = msg({ content: 'do this instead' })
+    await t.bridge.handleMessage(gone)
+    await t.bridge.handleMessage(next)
+    await t.tick()
+    expect(t.reactions.get(gone.id)).toEqual([Y])
+    t.bridge.messagesDeleted([t.deleteMessage('C1', gone.id)])
+    finishTurn(t, 'local job done')
+    await t.tick()
+    expect(t.injected.map((i) => i.text)).toEqual(['[Discord #proj · Owen (owner)] do this instead'])
+    expect(t.reactions.get(next.id)).toEqual([B])
+    finishTurn(t, 'did it')
+    await t.settle()
+    expect(t.calls).toEqual([])
+    expect(t.posted.map((p) => p.text)).toEqual(['**Owen (on their computer):** long local job', 'local job done', 'did it'])
+    // Nothing more is done to the deleted message, and one line says why.
+    expect(t.reactionLog.filter((l) => l.startsWith(gone.id))).toEqual([`${gone.id} +${Y}`])
+    expect(t.logs.filter((l) => l.includes(gone.id))).toEqual([`proj: message ${gone.id} was deleted in Discord before its turn; dropped`])
+    expect(reg.getInflight('proj')).toEqual([])
+  })
+
+  test('a message Claude is already working on carries on; its later reactions fail quietly', async () => {
+    const t = setup({ live: true })
+    await t.bridge.poll()
+    const m = msg({ content: 'long job' })
+    await t.bridge.handleMessage(m)
+    await t.settle()
+    expect(t.reactions.get(m.id)).toEqual([B])
+    t.bridge.messagesDeleted([t.deleteMessage('C1', m.id)])
+    const next = msg({ content: 'after' })
+    await t.bridge.handleMessage(next)
+    await t.tick()
+    expect(t.injected.length).toBe(1)
+    home.append(SID, [entry.reply('long job done'), entry.turnEnd()])
+    await t.tick()
+    expect(t.injected.map((i) => i.text)).toEqual(['[Discord #proj · Owen (owner)] long job', '[Discord #proj · Owen (owner)] after'])
+    expect(t.posted.map((p) => p.text)).toEqual(['long job done'])
+    expect(t.reactionLog).toContain(`${m.id} +${G_}`)
+    expect(t.logs.some((l) => l.includes(`reaction ${G_} on ${m.id}: Unknown Message`))).toBe(true)
+    expect(t.logs.some((l) => l.includes('dropped'))).toBe(false)
+  })
+
+  test('a message folded into a running turn is not sent again once deleted', async () => {
+    const t = setup({ live: true, inject: 'fold-once' })
+    await t.bridge.poll()
+    const m = msg({ content: 'are the tests green?' })
+    await t.bridge.handleMessage(m)
+    await t.tick()
+    expect(t.injected.length).toBe(1)
+    t.bridge.messagesDeleted([t.deleteMessage('C1', m.id)])
+    home.append(SID, [entry.reply('answer to the typed prompt'), entry.turnEnd()])
+    await t.settle()
+    expect(t.injected.length).toBe(1)
+    expect(t.posted.map((p) => p.text)).toEqual(['**Owen (on their computer):** typed just now', 'answer to the typed prompt'])
+    expect(t.logs.filter((l) => l.includes('dropped'))).toEqual([`proj: message ${m.id} was deleted in Discord before its turn; dropped`])
+  })
+
+  test('a bulk delete drops every waiting message it names', async () => {
+    const t = await busy()
+    const ms = [msg({ content: 'one' }), msg({ content: 'two' }), msg({ content: 'three' })]
+    for (const m of ms) await t.bridge.handleMessage(m)
+    await t.tick()
+    t.bridge.messagesDeleted([t.deleteMessage('C1', ms[0].id), t.deleteMessage('C1', ms[2].id)])
+    finishTurn(t, 'local job done')
+    await t.tick()
+    finishTurn(t, 'reply two')
+    await t.settle()
+    expect(t.injected.map((i) => i.text)).toEqual(['[Discord #proj · Owen (owner)] two'])
+    expect(t.reactions.get(ms[1].id)).toEqual([G_])
+  })
+
+  test('a message deleted before it was queued is dropped too', async () => {
+    const t = setup({ live: true })
+    await t.bridge.poll()
+    const m = msg()
+    t.bridge.messagesDeleted([t.deleteMessage('C1', m.id)])
+    await t.bridge.handleMessage(m)
+    await t.settle()
+    expect(t.injected).toEqual([])
+    expect(t.reactionLog).toEqual([])
+    // A deletion is kept only a short while; a much later message with that id would be delivered.
+    const late = msg()
+    t.bridge.messagesDeleted([{ chatId: 'C1', messageId: late.id }])
+    t.advance(61_000)
+    await t.bridge.handleMessage(late)
+    await t.settle()
+    expect(t.injected.length).toBe(1)
   })
 })
 

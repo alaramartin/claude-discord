@@ -179,6 +179,8 @@ export type TaskStore = {
   put(t: Task): void
   /** Read, change and write one task. */
   update(id: string, f: (t: Task) => void): Task | null
+  /** Delete a task's file. */
+  remove(id: string): void
   getCursor(key: string): string | null
   setCursor(key: string, id: string): void
 }
@@ -228,6 +230,9 @@ export function openTasks(home: string): TaskStore {
       f(t)
       store.put(t)
       return t
+    },
+    remove(id) {
+      rmSync(path(id), { force: true })
     },
     getCursor(key) {
       const c = read(join(dir, `cursor-${key}.json`))

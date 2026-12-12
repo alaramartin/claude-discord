@@ -189,6 +189,30 @@ describe('#ideas', () => {
     expect(store.list().length).toBe(2)
   })
 
+  test('a queued idea whose message is deleted never starts; a started one carries on', async () => {
+    const t = setup({ config: { ideaThreads: 'idea-message' } })
+    const a = await t.idea('[widgets] first')
+    const b = await t.idea('[widgets] second')
+    const c = await t.idea('[widgets] third')
+    await t.engine.tick()
+    expect(store.get(a)!.state).toBe('working')
+    expect(shown(t, b)).toEqual(['🟨'])
+    t.engine.messagesDeleted([
+      { chatId: IDEAS, messageId: a },
+      { chatId: IDEAS, messageId: b },
+      // Another channel's id never matches a task.
+      { chatId: 'ELSEWHERE', messageId: c },
+    ])
+    expect(store.get(a)!.state).toBe('working')
+    expect(store.get(b)).toBeNull()
+    expect(store.get(c)!.state).toBe('queued')
+    store.update(a, (x) => (x.state = 'pr'))
+    await t.engine.tick()
+    expect(store.get(c)!.state).toBe('working')
+    expect(t.runs.filter((r) => r.fn === 'start').map((r) => (r.opts as any).prompt.includes('second'))).toEqual([false, false])
+    expect(t.apiCalls.filter((x) => x.fn === 'createThread').map((x) => x.args[2])).toEqual([a, c])
+  })
+
   test('ambiguous tag: numbered question mentioning the owner, answered by a reply, alias learned', async () => {
     const t = setup({ config: { ideaThreads: 'idea-message' } })
     const a = await t.idea('[site] fix the header')

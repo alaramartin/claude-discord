@@ -113,6 +113,8 @@ State lives in `~/.claude/channels/claude-discord/`, or `CLAUDE_DISCORD_HOME`: t
 
 **One at a time.** A message waits in the bridge (🟨) until the session is free: no turn in progress by the transcript, and no permission prompt open. A session that stays busy between turns because background tasks or agents are running counts as free once its status and transcript have been still for 5 seconds. If a turn starts at the very moment a message is handed over, Claude Code shows the message to that turn instead of giving it its own; the bridge notices and sends it again once the session is free, with a line saying Claude may already have seen it.
 
+**Deleted messages.** Deleting a message that is still waiting (🟨) cancels it, whoever deletes it. Claude never sees it, nothing is posted about it, and the next message moves up. This holds for a message waiting to be sent again after a turn caught it too. A message Claude is already working on (🟦) is not stopped by deleting it; its turn runs to the end and the reply is posted as usual.
+
 **Turn ends.** A turn counts as done when Claude Code writes its end-of-turn entry, when the next turn starts, or when the session is idle or gone with no new transcript entries for 5 seconds.
 
 **Approvals.** A session at a permission prompt does not read Discord. The bridge posts "Claude is waiting for the owner's approval in the Claude app" once per wait.
@@ -140,7 +142,7 @@ One message takes at most 10 files, 20 MiB per file and 25 MiB in all. Nothing i
 The bridge remembers, for every linked channel and thread, the last message it handled, and reads what came after when it connects (start, wake, reconnect, and every 5 minutes).
 
 - Messages younger than `catchUpAskAfterMinutes` are handled as if they had just arrived.
-- Older ones get ⏸️, and the bot asks once per chat, as a reply to the oldest, mentioning their authors and you. Only you answer: `yes`, `no`, or by number (`yes 2`, `no 1,3`), as a reply or a plain message in that chat. `yes` delivers them in order with a note of when they were sent; `no` marks them ⏭️. Nothing expires.
+- Older ones get ⏸️, and the bot asks once per chat, as a reply to the oldest, mentioning their authors and you. Only you answer: `yes`, `no`, or by number (`yes 2`, `no 1,3`), as a reply or a plain message in that chat. `yes` delivers them in order with a note of when they were sent; `no` marks them ⏭️. Nothing expires. A held message that is deleted is left out of what `yes` delivers. The numbers stay as the question showed them, so `yes 2` for a deleted message 2 delivers nothing. Once every message a question asked about is deleted, the question is closed.
 - A `cut off from claude` in the backlog is applied first. Earlier messages get ⏭️ and later ones are ignored until a `reconnect to claude`. Old `/status`, `/mode`, `/model` and `/effort` commands get ⏭️.
 - A cut-off project is not caught up; when turned back on, it starts from that moment. A newly linked channel starts at the time it was linked.
 
@@ -154,7 +156,7 @@ The bridge remembers, for every linked channel and thread, the last message it h
 
 **Running.** Each task gets a thread (feedback: in the project's linked channel; ideas: see `ideaThreads`) and a new background session in auto mode on its own git worktree. The session commits, pushes a branch, opens a pull request and records it with `task pr`. It never merges. When unsure it asks you with `ask`, which mentions you in the thread; your answer there puts it back to work. A project without a GitHub repository gets a question in `#ideas`: reply `direct` (change the folder in place; done when the turn ends), `repo` (create a private repository and push, for a git folder with commits) or `skip`. A folder Claude Code has not been trusted in gets a question too: open a Claude session there once, then reply `retry`.
 
-**States** show on the source message: 🟨 queued, 🟦 working, ❓ question, 🇵 🇷 pull request open, ✅ merged or done, 🚫 closed or skipped, 🟥 failed, 📝 note. One task runs at a time (`taskConcurrency`), oldest first; a task waiting for an answer or with its pull request open does not hold the slot.
+**States** show on the source message: 🟨 queued, 🟦 working, ❓ question, 🇵 🇷 pull request open, ✅ merged or done, 🚫 closed or skipped, 🟥 failed, 📝 note. One task runs at a time (`taskConcurrency`), oldest first; a task waiting for an answer or with its pull request open does not hold the slot. Deleting the source message of a task that has not started (🟨, 📝, or ❓ before it has a thread) drops the task. A task that has started carries on.
 
 **Retries.** A turn that ends with no pull request and no question gets one reminder, then the task fails. A launch failure is retried after 1 and 5 minutes, then fails. A session that stops mid-task is restarted twice, then the task fails. `task retry` starts a failed task again.
 

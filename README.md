@@ -74,6 +74,8 @@ Commands work with `!` as well as `/`. From your Mac, `claude-discord set model|
 | ✅ | | pull request merged (or a direct change done) |
 | 🚫 | | pull request closed, or the task skipped |
 
+Deleting a message that is still waiting (🟨) cancels it, and a queued idea or feedback task is dropped the same way. Deleting a message Claude is already working on (🟦) does not stop it.
+
 A turn that runs longer than 30 seconds also gets a progress message, such as "⏳ Working for 3m 05s / Now: editing link.ts", which is deleted when the reply arrives.
 
 ## #ideas

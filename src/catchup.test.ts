@@ -236,6 +236,49 @@ describe('catch-up', () => {
     expect(t.questions()).toEqual([])
   })
 
+  test('a held message deleted in Discord is left out of yes; the numbers stay as the question showed them', async () => {
+    const t = setup()
+    const c = await started(t)
+    const a = t.say('C1', 'ANA', 'one', 50)
+    const b = t.say('C1', 'BEN', 'two', 45)
+    const d = t.say('C1', 'ANA', 'three', 40)
+    await c.sweep()
+    c.messagesDeleted([{ chatId: 'C1', messageId: b }])
+    expect(c.waiting().map((w) => [w.n, !!w.deleted])).toEqual([[1, false], [2, true], [3, false]])
+    // "yes 2" names the deleted one: it is answered, and nothing is delivered.
+    expect(await c.onLive(t.live('C1', OWNER, 'yes 2'))).toBe(true)
+    expect(t.delivered).toEqual([])
+    expect(await c.onLive(t.live('C1', OWNER, 'yes 3'))).toBe(true)
+    expect(t.delivered.map((m) => m.id)).toEqual([d])
+    // A sweep that saves afterwards does not bring the deleted one back.
+    c.messagesDeleted([{ chatId: 'C1', messageId: a }])
+    expect(c.waiting()).toEqual([])
+    await c.sweep()
+    expect(c.waiting()).toEqual([])
+    // Every message the question asked about is gone, so a yes is ordinary chat again.
+    expect(await c.onLive(t.live('C1', OWNER, 'yes'))).toBe(false)
+    expect(t.delivered.map((m) => m.id)).toEqual([d])
+  })
+
+  test('a deletion while a sweep runs is not undone by the sweep saving', async () => {
+    const t = setup()
+    const c = await started(t)
+    const a = t.say('C1', 'ANA', 'one', 50)
+    const b = t.say('C1', 'ANA', 'two', 45)
+    await c.sweep()
+    t.say('C1', 'BEN', 'more', 40)
+    // The deletion arrives while the sweep reads the channel, after it loaded the state.
+    const list = t.api.listMessages
+    t.api.listMessages = async (...args) => {
+      c.messagesDeleted([{ chatId: 'C1', messageId: a }])
+      return list(...args)
+    }
+    await c.sweep()
+    expect(c.waiting().find((w) => w.id === a)?.deleted).toBe(true)
+    expect(await c.onLive(t.live('C1', OWNER, 'yes', { replyTo: c.waiting().find((w) => w.id === b)!.questionId }))).toBe(true)
+    expect(t.delivered.map((m) => m.id)).toEqual([b])
+  })
+
   test('a channel linked after the first run starts at its link time', async () => {
     const t = setup()
     const c = await started(t)

@@ -796,6 +796,26 @@ export function createTaskEngine(deps: TaskEngineDeps) {
     }
   }
 
+  /**
+   * Source messages deleted in Discord. A task that has not started (no thread, session or branch yet,
+   * and not being started right now) is dropped and never starts. A started task carries on.
+   */
+  function messagesDeleted(refs: { chatId: string; messageId: string }[]): void {
+    for (const r of refs) {
+      let t: Task | null
+      try {
+        t = tasks.get(r.messageId)
+      } catch {
+        continue
+      }
+      if (!t || t.source.channelId !== r.chatId || t.cloud) continue
+      if (starting.has(t.id) || t.threadId || t.record || t.branch || t.sessionId) continue
+      if (!['queued', 'noted', 'question'].includes(t.state)) continue
+      tasks.remove(t.id)
+      log(`task ${t.id}: its message was deleted in Discord before it started; dropped`)
+    }
+  }
+
   /** Wait for sessions being started (tests). */
   async function settled(): Promise<void> {
     while (starting.size) await new Promise((r) => setTimeout(r, 5))
@@ -804,6 +824,7 @@ export function createTaskEngine(deps: TaskEngineDeps) {
   return {
     onMessage,
     onReaction,
+    messagesDeleted,
     onTurnEnd,
     tick,
     settled,

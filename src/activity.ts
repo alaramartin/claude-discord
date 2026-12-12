@@ -116,6 +116,12 @@ export function createActivity(deps: ActivityDeps) {
     mark(session, ref, SQUARE.waiting, { stage: 'held', text })
   }
 
+  /** Stop following a message without any Discord call: it was deleted there. */
+  function drop(session: string, ref: MessageRef): void {
+    marks.delete(ref.messageId)
+    persist(session)
+  }
+
   /** A message going into a live session's inbox under this msg_id; its own turn start turns it blue. */
   function expectPeer(msgId: string, session: string, ref: MessageRef): void {
     peers.set(msgId, { session, ref })
@@ -275,7 +281,7 @@ export function createActivity(deps: ActivityDeps) {
     while (ops.size) await Promise.all([...ops])
   }
 
-  return { mark, hold, expectPeer, forgetPeer, peerStarted, beginTurn, endTurn, onEntry, replied, tick, current, settle, forget, flush }
+  return { mark, hold, drop, expectPeer, forgetPeer, peerStarted, beginTurn, endTurn, onEntry, replied, tick, current, settle, forget, flush }
 }
 
 /** Index of the entry that started this message's own turn, or -1. */
