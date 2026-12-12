@@ -15,6 +15,7 @@ This is an unofficial tool. Anthropic and Discord did not make it and do not sup
 - See at a glance where each message is: a reaction shows whether it is waiting, being worked on or done.
 - Post ideas, or let people post feedback, and get pull requests back to review later.
 - Cut a channel off from Claude with one message.
+- Run tasks as Claude Code cloud sessions while the Mac is closed, and move a channel's work to the cloud and back.
 
 ## Quick start
 
@@ -54,6 +55,8 @@ Then, in any Claude Code session, say "create a Discord channel for this". Claud
 | `reconnect to claude` | Turns it back on. |
 | `/close`, `close this thread` | In a branch thread: closes it. In the channel, `/close <thread name>`. |
 | `/rename <new name>` | Renames the thread it is sent in. In the channel, `/rename <thread name> to <new name>`. |
+| `/cloud` | Moves the work in this channel or thread to a cloud run. |
+| `/local` | Brings it back to the session on the Mac. |
 
 Commands work with `!` as well as `/`. From your Mac, `claude-discord set model|effort|mode <value>` and `claude-discord channel off|on` do the same.
 
@@ -104,17 +107,23 @@ The bridge only works while your Mac is on and awake. Discord keeps everything s
 - Older messages in a session's channel get ⏸️, and the bot asks whether Claude should start on them. You answer `yes` or `no`, or pick some by number (`yes 2`). The people who wrote them are mentioned so they know.
 - Ideas, and feedback with your 👍, are picked up without a question.
 
+## In the cloud
+
+With the cloud set up (see [docs/cloud.md](docs/cloud.md)), tasks keep going while the Mac is closed. React ☁️ to an idea to run it as a Claude Code cloud session, or send `/cloud` in a project channel or thread to move its work there; `/local` brings it back. A small checker hosted on Cloudflare watches Discord every minute and starts the cloud runs, so the Mac is never woken. When an idea waits 10 minutes because the Mac is away, the bot asks whether to run it in the cloud.
+
+Cloud runs report in Discord and end with a pull request. Write in their thread to steer them; a new run picks up where the last one stopped.
+
 ## Owner and members
 
 You are the owner. You decide who is in each channel, and only you can change the model, effort or mode, cut a channel off or turn it back on, approve feedback, and answer the bot's questions. Only you can ask Claude to look at or control your computer, or send files from outside the project.
 
-Only you can close or rename a thread.
+Only you can close or rename a thread, or move work to the cloud and back.
 
 Members you invite can talk to Claude in that channel and its threads, ask for branches and use `/status`.
 
 ## Limits
 
-- Your Mac has to be on, awake and online for anything to happen.
+- Without the cloud set up, your Mac has to be on, awake and online for anything to happen.
 - Model, effort and mode cannot be changed from Discord while the session is open in the desktop app or a terminal. Change them there.
 - When Claude needs approval for an action, you approve it in the Claude app. The bot says in the channel that it is waiting.
 - It relies on internal Claude Code interfaces that a Claude Code update can change.

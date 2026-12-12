@@ -353,6 +353,21 @@ describe('/cloud while the Mac is away', () => {
 })
 
 describe('the Worker', () => {
+  test('does nothing until its secrets are set', async () => {
+    let n = 0
+    const { kv } = fakeKv()
+    const logs: string[] = []
+    const log = console.log
+    console.log = (l: string) => logs.push(l)
+    try {
+      await runScheduled({ DISCORD_BOT_TOKEN: '', ROUTINE_URL: '', ROUTINE_TOKEN: '', CHECKER_CONFIG: '', STATE: kv }, Date.now(), (async () => (n++, new Response('[]'))) as unknown as typeof fetch)
+    } finally {
+      console.log = log
+    }
+    expect(n).toBe(0)
+    expect(logs[0]).toContain('not configured yet')
+  })
+
   test('answers every request with 404', async () => {
     const r = await worker.fetch()
     expect(r.status).toBe(404)

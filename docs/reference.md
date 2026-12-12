@@ -34,6 +34,12 @@ Messages reach Claude with a label in front, such as `[Discord #site · Ana (mem
 | `project add <alias> <path>` / `project list` / `project remove <alias>` | Names a folder for `[tag]`s in `#ideas`. |
 | `task list` / `task retry <message id>` | Shows tasks, or queues a failed, closed or skipped one again. |
 | `ask "<question>"` / `task pr <url>` | Run by a task's own session: ask you a question in the task's thread, or record its pull request (it must be on the project's GitHub repository). |
+| `cloud status` | Whether the routine's URL and token files are there, the cloud repositories, and whether the checker's configuration is up to date. Never prints the URL or the token. |
+| `cloud repo add\|remove\|list [<owner/name>]` | The repositories attached to the `discord-tasks` routine. |
+| `cloud checker-config [--out path]` | Writes the checker's configuration, `checker/config.json` by default. |
+| `cloud fire --message <id> [--channel <id>] [--dry-run]` | Runs an `#ideas` message (or a `#feedback` one with `--channel`) in the cloud, as the checker would. `--dry-run` prints the text the run would get and changes nothing. |
+| `cloud move --branch <b> --summary "<hand-off>"` | Run by a session: turns cloud mode on for its chat and starts a run from the pushed branch and the hand-off. |
+| `cloud local` | Run by a session: turns cloud mode off for its chat and prints what was said there meanwhile. |
 | `bridge` | Runs the bridge in the foreground, logging to stdout. |
 | `bridge install` / `bridge uninstall` | Runs the bridge at login with a LaunchAgent (`com.claude-discord.bridge`), logging to `~/Library/Logs/claude-discord/bridge.log`. |
 
@@ -53,6 +59,9 @@ Handled by the bridge, never given to Claude. They start with `/` or `!` and are
 | `/close <thread name>` | owner | In the project channel, closes the named branch thread. The name is matched loosely against the thread's name and branch name; when nothing or more than one thread fits, the bot lists the open threads. `/close` alone in the channel shows how to use it. |
 | `/rename <new name>` | owner | In a thread that belongs to a session, renames that thread. Works in a closed thread too. |
 | `/rename <thread name> to <new name>` | owner | In the project channel, renames the named thread, matched like `/close`. The text before the first ` to ` is the thread; the rest is the new name. Without ` to `, or when nothing fits, the bot replies with usage and the project's threads. |
+
+| `/cloud` | owner | In a project channel or branch thread: the session pushes its branch and writes a hand-off, then a cloud run carries on. Refused when the cloud files are missing, the folder has no GitHub remote, or the repository is not a cloud repository. When the bridge has not acknowledged it (☁️) after two minutes, the checker starts a run from GitHub instead. See [cloud.md](cloud.md). |
+| `/local` | owner | In a chat in the cloud: back to the session on the Mac, which gets the chat's history. While the move is still under way, it cancels it. |
 
 While a project is cut off, everything sent in its chats is ignored except the owner's reconnect. Settings changes follow the same rules as `set` above.
 
@@ -79,7 +88,7 @@ Renaming changes only the thread's name on Discord. The git branch, the worktree
 
 ## Settings
 
-State lives in `~/.claude/channels/claude-discord/`, or `CLAUDE_DISCORD_HOME`: the bot token in `.env` (`DISCORD_BOT_TOKEN=…`), settings in `config.json`, one file per linked session in `sessions/`, reading positions in `cursors/`, tasks in `tasks/`, and catch-up state in `catchup.json`. `CLAUDE_CONFIG_DIR` points at Claude Code's own folder if it is not `~/.claude`.
+State lives in `~/.claude/channels/claude-discord/`, or `CLAUDE_DISCORD_HOME`: the bot token in `.env` (`DISCORD_BOT_TOKEN=…`), settings in `config.json`, one file per linked session in `sessions/`, reading positions in `cursors/`, tasks in `tasks/`, and catch-up state in `catchup.json`. The cloud routine's fire URL and token are in `cloud-routine.url` and `cloud-routine.token`. `CLAUDE_CONFIG_DIR` points at Claude Code's own folder if it is not `~/.claude`.
 
 `config.json` keys:
 
@@ -88,6 +97,7 @@ State lives in `~/.claude/channels/claude-discord/`, or `CLAUDE_DISCORD_HOME`: t
 | `guildId`, `ownerId` | set by `setup` | Your server and your Discord user id. |
 | `progressUpdates` | `true` | Post progress messages during long turns. |
 | `catchUpAskAfterMinutes` | `5` | Messages missed while away and older than this are asked about first. |
+| `cloud` | from `cloud repo add` | `{ "repos": ["owner/name"] }`: repositories attached to the cloud routine. |
 | `ideas` | set by `ideas create` | The `#ideas` channel. |
 | `feedback` | set by `feedback create` | Feedback channels and their projects. |
 | `ideaThreads` | `"project-channel"` | Where an idea's thread goes: its project's channel, or `"idea-message"` to start it from the idea in `#ideas`. |
@@ -148,7 +158,9 @@ The bridge remembers, for every linked channel and thread, the last message it h
 
 **Retries.** A turn that ends with no pull request and no question gets one reminder, then the task fails. A launch failure is retried after 1 and 5 minutes, then fails. A session that stops mid-task is restarted twice, then the task fails. `task retry` starts a failed task again.
 
-**Catching up.** On start, reconnect and every 5 minutes, the bridge reads `#ideas` from where it left off and recent `#feedback` (up to `sweepMessages` messages or `sweepDays` days) for your 👍. A message with the bot's 🟦, 🇵, ✅, ❓, 🟥 or 🚫 is never started again. Open pull requests are checked every 10 minutes; after a merge the task's session, worktree and thread link are removed.
+**Catching up.** On start, reconnect and every 5 minutes, the bridge reads `#ideas` from where it left off and recent `#feedback` (up to `sweepMessages` messages or `sweepDays` days) for your 👍. A message with the bot's 🟦, 🇵, ✅, ❓, 🟥 or 🚫 is never started again, and neither is one with a ☁️, which belongs to the cloud.
+
+**Cloud.** Your ☁️ on an idea that has not started hands it to the cloud checker. Before a task's first start the bridge shows 🟦 and then reads the message; when the checker's ☁️ is there and still there a few seconds later, the task is the cloud's. Pull requests from cloud runs carry the line `claude-discord-task: <channel id>/<message id>`; the bridge finds them in the cloud repositories every 10 minutes and follows them to their merge like its own. Chats in cloud mode get nothing delivered, and catch-up skips them except for your `/local`. See [cloud.md](cloud.md). Open pull requests are checked every 10 minutes; after a merge the task's session, worktree and thread link are removed.
 
 ## Known behaviour
 

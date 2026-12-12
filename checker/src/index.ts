@@ -25,10 +25,15 @@ export function parseConfig(raw: string): CheckerConfig {
 }
 
 export async function runScheduled(env: Env, now: number, fetchFn: typeof fetch = fetch): Promise<void> {
+  const missing = (['DISCORD_BOT_TOKEN', 'ROUTINE_URL', 'ROUTINE_TOKEN', 'CHECKER_CONFIG'] as const).filter((k) => !env[k]?.trim())
+  if (missing.length) {
+    console.log(`not configured yet: set the secrets ${missing.join(', ')}`)
+    return
+  }
   const config = parseConfig(env.CHECKER_CONFIG)
   const budget = { left: DISCORD_BUDGET }
   await tick({
-    api: createCheckerApi(env.DISCORD_BOT_TOKEN, fetchFn, budget),
+    api: createCheckerApi(env.DISCORD_BOT_TOKEN.trim(), fetchFn, budget),
     kv: env.STATE,
     config,
     fire: (text) => fireRoutine(fetchFn, { url: env.ROUTINE_URL.trim(), token: env.ROUTINE_TOKEN.trim() }, text),
