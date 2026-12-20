@@ -72,8 +72,11 @@ While a project is cut off, everything sent in its chats is ignored except the o
 Closing applies to branch threads and to task threads from `#ideas` and `#feedback`. Project channels are not closed. A close from Discord happens at once; one from `branch close` or `task done` waits until the session is free (at most 10 minutes), so a session can close its own thread and finish its reply first. When a thread closes:
 
 - A background session is stopped (`claude stop`) and its job record dropped. A session open in the desktop app or a terminal keeps running there and stops getting Discord messages.
-- The git branch is always kept. The worktree is removed with `git worktree remove` only when it has no uncommitted changes, no untracked files and no commits missing from every remote, and no other session works in it. Otherwise it stays.
-- The bot posts one note in the thread: the branch name, and a warning with the worktree's path when uncommitted changes were left there.
+- The git branch is always kept. The project's main checkout is never touched.
+- The session's worktree is found from its transcript. Claude Code writes a `worktree-state` entry with the worktree's path when a session enters one, and the bridge saves that path on the record (`worktree`). The record's `cwd` stays the folder the session was started from. A record without a saved worktree gets it from the transcript at close time. Git has to confirm the path is inside a linked worktree of a repository, and the bridge then works on that worktree's top folder. A detached HEAD counts too.
+- The worktree is removed with `git worktree remove` (never `--force`) when it has no uncommitted changes, no untracked files and no commits missing from every remote, the session stopped, and no other open thread or running Claude session works inside it.
+- A locked worktree stays, unless Claude Code wrote the lock (reason `claude session <name> (pid <n> start …)`) and that process has exited. The bridge then unlocks it and removes it. If git still refuses, the lock is put back.
+- The bot posts one note in the thread. It names the branch, or the commit when the worktree had no branch checked out. It says the worktree was removed, or gives its path and why it stayed: uncommitted changes, the number of unpushed commits, another session working in it, a lock (with its reason), or git refusing (with git's last line).
 - The thread is archived and locked. Locking needs the bot's Manage Threads permission; without it the thread is only archived.
 - The record is marked closed (`closedAt`). Messages in the thread are ignored, nothing more is posted, and squares and progress messages still showing for it are removed. `list` shows it as closed.
 

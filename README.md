@@ -35,7 +35,7 @@ The optional cloud part adds a small Cloudflare Worker that checks Discord every
 
 **Branch off.** Ask Claude in the channel to branch, for example "branch this into a thread and try the other approach". It opens a thread with its own Claude session in its own git worktree, and that session answers in the thread.
 
-**Close a thread.** Send `/close`, `close this thread` or `close the thread` in a branch thread or a task thread, or `/close <thread name>` in the project channel. The bot stops the thread's session, keeps its git branch, posts a short note and archives the thread. A worktree with uncommitted or unpushed work stays where it is, and the note says so. A closed task is marked 🚫, unless it is done or has an open pull request, which it keeps following. Send `/done` instead to mark the task done (✅) and close its thread.
+**Close a thread.** Send `/close`, `close this thread` or `close the thread` in a branch thread or a task thread, or `/close <thread name>` in the project channel. The bot stops the thread's session, keeps its git branch, posts a short note and archives the thread. Its worktree is removed when nothing in it is uncommitted or unpushed. Otherwise the worktree stays where it is, and the note gives its path and the reason. A closed task is marked 🚫, unless it is done or has an open pull request, which it keeps following. Send `/done` instead to mark the task done (✅) and close its thread.
 
 **Rename a thread.** Send `/rename <new name>` in the thread, or `/rename <thread name> to <new name>` in the project channel, for example `/rename fix to closed-fix`. Only the Discord name changes. Closed threads can be renamed too and stay closed.
 

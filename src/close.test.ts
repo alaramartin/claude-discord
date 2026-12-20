@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, writeFileSync } from 'fs'
-import { join } from 'path'
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'fs'
+import { basename, dirname, join } from 'path'
 import { createBridge, type ChatMessage } from './bridge'
 import { runCli, type CliDeps } from './cli'
 import { createDiscordApi } from './discord-api'
@@ -335,6 +335,199 @@ describe('the worktree on close (real git)', () => {
   test('the main checkout is not a worktree to close', async () => {
     const { main } = await repo()
     expect(await createRunner('claude').closeWorktree(main, true)).toBeNull()
+  })
+})
+
+describe('closing a thread whose session entered a worktree (real git)', () => {
+  const git = async (cwd: string, ...args: string[]) => {
+    const r = await run(['git', ...args], cwd)
+    if (r.code !== 0) throw new Error(r.stderr)
+    return r.stdout.trim()
+  }
+  /** A repository with a pushed main, and a worktree whose name and branch differ from the thread's name. */
+  async function repo() {
+    const root = realpathSync(tempDir('cd-close-wt-'))
+    const upstream = join(root, 'upstream.git')
+    const main = join(root, 'main')
+    mkdirSync(main)
+    await git(root, 'init', '-q', '--bare', upstream)
+    await git(main, 'init', '-q', '-b', 'main')
+    await git(main, 'config', 'user.email', 't@example.com')
+    await git(main, 'config', 'user.name', 'T')
+    writeFileSync(join(main, 'a.txt'), 'a\n')
+    await git(main, 'add', '.')
+    await git(main, 'commit', '-qm', 'first')
+    await git(main, 'remote', 'add', 'origin', upstream)
+    await git(main, 'push', '-q', 'origin', 'main')
+    const tree = join(main, '.claude', 'worktrees', 'residence-maps')
+    await git(main, 'worktree', 'add', '-q', '-b', 'unit-1-board', tree)
+    await git(tree, 'push', '-q', 'origin', 'unit-1-board')
+    return { main, tree }
+  }
+  const worktreeState = (path: string, sid = TSID) => ({
+    type: 'worktree-state',
+    worktreeSession: { originalCwd: dirname(dirname(dirname(path))), worktreePath: path, worktreeName: basename(path), worktreeBranch: 'unit-1-board', originalBranch: 'main', sessionId: sid },
+    sessionId: sid,
+  })
+
+  /** The thread record proj--fix works from the main checkout, as a `-w` fork's record does. */
+  function setupReal(main: string, o: { worktree?: string; lockPidsAlive?: number[] } = {}) {
+    reg.update('proj--fix', { cwd: main, worktree: o.worktree })
+    const { chat, posted, closedThreads } = fakeChat({ C1: 'proj', T1: 'fix' })
+    const alive = new Set(o.lockPidsAlive ?? [])
+    const runner = createRunner('claude', { isAlive: (p) => alive.has(p) })
+    const bridge = createBridge({ registry: reg, claudeHome: home.root, runner, chat, isAlive: () => true, pollMs: 5, deliveryTimeoutMs: 200, settleMs: 0, inject: async (_s, _t, id) => id })
+    const close = async () => {
+      await bridge.handleMessage(msg({}))
+      await bridge.idle()
+      expect(closedThreads).toEqual(['T1'])
+      return posted.filter((p) => p.chatId === 'T1').at(-1)!.text
+    }
+    return { bridge, close }
+  }
+  const listed = (main: string) => git(main, 'worktree', 'list', '--porcelain')
+  const branchExists = async (main: string, b: string) => (await git(main, 'branch', '--list', b)).includes(b)
+
+  test('learned from a worktree-state entry as it is mirrored: clean and pushed, removed; branch and main stay', async () => {
+    const { main, tree } = await repo()
+    const t = setupReal(main)
+    await t.bridge.poll()
+    home.append(TSID, [worktreeState(tree), entry.prompt('working')])
+    await t.bridge.poll()
+    expect(reg.get('proj--fix')!.worktree).toBe(tree)
+    expect(reg.get('proj--fix')!.cwd).toBe(main)
+    const note = await t.close()
+    expect(note).toContain('The branch unit-1-board is kept.')
+    expect(note).toContain('Its worktree had nothing uncommitted or unpushed and was removed.')
+    expect(existsSync(tree)).toBe(false)
+    expect(await branchExists(main, 'unit-1-board')).toBe(true)
+    expect(existsSync(join(main, 'a.txt'))).toBe(true)
+  })
+
+  test('a worktree-state entry with no worktree clears it', async () => {
+    const { main, tree } = await repo()
+    const t = setupReal(main)
+    await t.bridge.poll()
+    home.append(TSID, [worktreeState(tree), { type: 'worktree-state', worktreeSession: null, sessionId: TSID }, entry.prompt('back')])
+    await t.bridge.poll()
+    expect(reg.get('proj--fix')!.worktree).toBeUndefined()
+  })
+
+  test('learned at close time from the transcript when the record has no worktree', async () => {
+    const { main, tree } = await repo()
+    home.write(TSID, [worktreeState(join(main, '.claude', 'worktrees', 'other'), 'someone-else'), worktreeState(tree), entry.reply('done')])
+    const t = setupReal(main)
+    const note = await t.close()
+    expect(note).toContain('was removed')
+    expect(existsSync(tree)).toBe(false)
+    expect(await branchExists(main, 'unit-1-board')).toBe(true)
+  })
+
+  test('a recorded subfolder of the worktree closes the whole worktree', async () => {
+    const { main, tree } = await repo()
+    mkdirSync(join(tree, 'src'))
+    const t = setupReal(main, { worktree: join(tree, 'src') })
+    expect(await t.close()).toContain('was removed')
+    expect(existsSync(tree)).toBe(false)
+  })
+
+  test('detached HEAD, clean and pushed: removed, and the note names the commit', async () => {
+    const { main, tree } = await repo()
+    await git(tree, 'checkout', '-q', '--detach')
+    const head = (await git(tree, 'rev-parse', 'HEAD')).slice(0, 7)
+    const t = setupReal(main, { worktree: tree })
+    const note = await t.close()
+    expect(note).toStartWith(`Closing this thread. Its worktree had no branch checked out (it was at commit ${head}).`)
+    expect(note).toContain('was removed')
+    expect(existsSync(tree)).toBe(false)
+    expect(await branchExists(main, 'unit-1-board')).toBe(true)
+  })
+
+  test('uncommitted changes: kept, and the note gives the path', async () => {
+    const { main, tree } = await repo()
+    writeFileSync(join(tree, 'new.txt'), 'wip\n')
+    const note = await setupReal(main, { worktree: tree }).close()
+    expect(note).toContain(`Warning: the worktree at ${tree} has uncommitted changes. It was left in place.`)
+    expect(existsSync(join(tree, 'new.txt'))).toBe(true)
+  })
+
+  test('unpushed commits: kept, and the note gives the count', async () => {
+    const { main, tree } = await repo()
+    for (const n of ['1', '2']) {
+      writeFileSync(join(tree, `${n}.txt`), n)
+      await git(tree, 'add', '.')
+      await git(tree, '-c', 'user.email=t@example.com', '-c', 'user.name=T', 'commit', '-qm', n)
+    }
+    const note = await setupReal(main, { worktree: tree }).close()
+    expect(note).toContain(`The worktree at ${tree} has 2 commit(s) not pushed anywhere. It was left in place.`)
+    expect(existsSync(tree)).toBe(true)
+  })
+
+  test('another open record working inside it: kept', async () => {
+    const { main, tree } = await repo()
+    reg.put(record('proj--other', { kind: 'thread', parent: 'proj', claudeSessionId: 'sid-other', channelId: 'C1', threadId: 'T9', cwd: main, worktree: tree }))
+    const note = await setupReal(main, { worktree: tree }).close()
+    expect(note).toContain(`Another session works in the worktree at ${tree}, so it was left in place.`)
+    expect(existsSync(tree)).toBe(true)
+  })
+
+  test('a live session working inside it: kept', async () => {
+    const { main, tree } = await repo()
+    home.live({ pid: 7070, sessionId: 'sid-live', cwd: join(tree, 'src'), kind: 'interactive' })
+    const note = await setupReal(main, { worktree: tree }).close()
+    expect(note).toContain(`Another session works in the worktree at ${tree}`)
+    expect(existsSync(tree)).toBe(true)
+  })
+
+  test("locked by a Claude session whose process has exited: unlocked and removed", async () => {
+    const { main, tree } = await repo()
+    await git(main, 'worktree', 'lock', '--reason', 'claude session residence-maps (pid 4242 start Fri Dec 18 01:01:25 2026)', tree)
+    const note = await setupReal(main, { worktree: tree }).close()
+    expect(note).toContain('was removed')
+    expect(existsSync(tree)).toBe(false)
+    expect(await branchExists(main, 'unit-1-board')).toBe(true)
+  })
+
+  test('locked by a Claude process that still runs, or for another reason: kept, lock untouched', async () => {
+    for (const [reason, alive] of [
+      ['claude session residence-maps (pid 4242 start Fri Dec 18 01:01:25 2026)', [4242]],
+      ['on a USB disk', []],
+    ] as const) {
+      const { main, tree } = await repo()
+      await git(main, 'worktree', 'lock', '--reason', reason, tree)
+      reg.update('proj--fix', { closedAt: undefined })
+      const note = await setupReal(main, { worktree: tree, lockPidsAlive: [...alive] }).close()
+      expect(note).toContain(`The worktree at ${tree} is locked (${reason}). It was left in place.`)
+      expect(existsSync(tree)).toBe(true)
+      expect(await listed(main)).toContain(`locked ${reason}`)
+    }
+  })
+
+  test('the main checkout is never removed or altered, even when the record or transcript points at it', async () => {
+    const { main, tree } = await repo()
+    const before = await listed(main)
+    const status = await git(main, 'status', '--porcelain')
+    for (const wrong of [main, join(main, '.claude'), `${main}/`]) {
+      reg.update('proj--fix', { closedAt: undefined })
+      home.write(TSID, [worktreeState(wrong)])
+      for (const o of [{ worktree: wrong }, {}]) {
+        reg.update('proj--fix', { closedAt: undefined })
+        const note = await setupReal(main, o).close()
+        expect(note).toStartWith('Closing this thread (proj--fix).')
+      }
+    }
+    expect(existsSync(join(main, 'a.txt'))).toBe(true)
+    expect(existsSync(tree)).toBe(true)
+    expect(await listed(main)).toBe(before)
+    expect(await git(main, 'status', '--porcelain')).toBe(status)
+  })
+
+  test('a recorded worktree that no longer exists: no error, plain note', async () => {
+    const { main } = await repo()
+    const note = await setupReal(main, { worktree: join(main, '.claude', 'worktrees', 'gone') }).close()
+    expect(note).toStartWith('Closing this thread (proj--fix).')
+    expect(note).not.toContain('worktree')
+    expect(reg.get('proj--fix')!.closedAt).toBeTruthy()
   })
 })
 

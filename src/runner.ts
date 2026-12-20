@@ -1,5 +1,5 @@
 import { existsSync, realpathSync, rmSync } from 'fs'
-import { dirname, join, resolve } from 'path'
+import { join, resolve } from 'path'
 import type { Effort, PermissionMode } from './registry'
 
 /** Stored permission mode to the value of `claude --permission-mode`. */
@@ -51,11 +51,13 @@ export type Runner = {
    */
   stop(jobId: string): Promise<boolean>
   /**
-   * What is left in a linked git worktree, and with `remove`, remove it when it has nothing uncommitted
-   * (untracked files included) and no commits missing from every remote. The branch is never deleted.
-   * Null when cwd is not a linked worktree.
+   * What is left in the linked git worktree containing `cwd`, and with `remove`, remove it when it has
+   * nothing uncommitted (untracked files included), no commits missing from every remote, and `inUse`
+   * (given the worktree's top folder) is false. A lock written by a Claude session whose process has
+   * exited is lifted first; any other lock keeps the worktree. The branch is never deleted, and the
+   * main working tree is never touched. Null when cwd is not inside a linked worktree.
    */
-  closeWorktree(cwd: string, remove: boolean): Promise<WorktreeState | null>
+  closeWorktree(cwd: string, remove: boolean, inUse?: (path: string) => boolean): Promise<WorktreeState | null>
   /** Top folder of the git repository containing cwd, or null. */
   gitRoot(cwd: string): Promise<string | null>
 }
@@ -125,16 +127,35 @@ export async function run(cmd: string[], cwd: string, timeoutMs = 120_000): Prom
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
-export type Worktree = { root: string; branch: string }
+export type Worktree = {
+  /** The repository's main working tree. */
+  root: string
+  /** The linked worktree's top folder. */
+  path?: string
+  /** Empty on a detached HEAD. */
+  branch: string
+  /** Short commit id of HEAD. */
+  head?: string
+  /** Lock reason, empty when locked without one; absent when not locked. */
+  locked?: string
+}
 
 export type WorktreeState = {
   path: string
+  /** Empty on a detached HEAD; `head` then names the commit. */
   branch: string
+  head?: string
   /** Uncommitted changes or untracked files. */
   dirty: boolean
   /** Commits on the branch that no remote has. */
   unpushed: number
   removed: boolean
+  /** Kept because another session works in it. */
+  inUse?: boolean
+  /** Kept because it is locked: the lock's reason, possibly empty. */
+  locked?: string
+  /** Kept because `git worktree remove` failed: git's last line. */
+  refused?: string
 }
 
 /** Rebuild a removed worktree at `path` on its branch, starting from the repository's current HEAD. */
@@ -145,28 +166,69 @@ export async function restoreWorktree(tree: Worktree, path: string, exec: Exec =
   if (again.code !== 0) throw new Error(`could not restore the worktree ${path}: ${(again.stderr || add.stderr).trim().split('\n').at(-1) ?? ''}`)
 }
 
-/** The repository and branch behind a linked worktree folder, or null when cwd is not one. */
+const real = (p: string) => {
+  try {
+    return realpathSync(p)
+  } catch {
+    return p
+  }
+}
+
+/** One entry of `git worktree list --porcelain`. The first entry is always the main working tree. */
+type ListedWorktree = { path: string; head?: string; branch?: string; locked?: string }
+
+export function parseWorktreeList(text: string): ListedWorktree[] {
+  const out: ListedWorktree[] = []
+  for (const block of text.split(/\n\s*\n/)) {
+    let cur: ListedWorktree | null = null
+    for (const line of block.split('\n')) {
+      if (line.startsWith('worktree ')) cur = { path: line.slice('worktree '.length) }
+      else if (!cur) continue
+      else if (line.startsWith('HEAD ')) cur.head = line.slice(5)
+      else if (line.startsWith('branch ')) cur.branch = line.slice(7).replace(/^refs\/heads\//, '')
+      else if (line === 'locked' || line.startsWith('locked ')) cur.locked = line.slice(7)
+    }
+    if (cur) out.push(cur)
+  }
+  return out
+}
+
+/**
+ * The linked worktree that contains `cwd`, or null when cwd is not inside one. Git's own data decides:
+ * the folder's git dir must differ from the repository's common dir, and its top folder must be listed
+ * by `git worktree list` as a linked worktree, not the main working tree. Works on a detached HEAD.
+ */
 async function worktreeOf(cwd: string, exec: Exec = run): Promise<Worktree | null> {
   try {
-    const [common, top, branch] = await Promise.all([
-      exec(['git', '-C', cwd, 'rev-parse', '--git-common-dir'], cwd, 10_000),
-      exec(['git', '-C', cwd, 'rev-parse', '--show-toplevel'], cwd, 10_000),
-      exec(['git', '-C', cwd, 'branch', '--show-current'], cwd, 10_000),
-    ])
-    if (common.code !== 0 || top.code !== 0 || !branch.stdout.trim()) return null
-    const real = (p: string) => {
-      try {
-        return realpathSync(p)
-      } catch {
-        return p
-      }
+    if (!existsSync(cwd)) return null
+    const r = await exec(['git', '-C', cwd, 'rev-parse', '--git-dir', '--git-common-dir', '--show-toplevel'], cwd, 10_000)
+    if (r.code !== 0) return null
+    const [gitDir, common, top] = r.stdout.split('\n').map((l) => l.trim())
+    if (!gitDir || !common || !top) return null
+    if (real(resolve(cwd, gitDir)) === real(resolve(cwd, common))) return null
+    const listed = await exec(['git', '-C', top, 'worktree', 'list', '--porcelain'], top, 10_000)
+    if (listed.code !== 0) return null
+    const trees = parseWorktreeList(listed.stdout)
+    const main = trees[0]
+    if (!main || real(main.path) === real(top)) return null
+    const hit = trees.slice(1).find((t) => real(t.path) === real(top))
+    if (!hit) return null
+    return {
+      root: main.path,
+      path: top,
+      branch: hit.branch ?? '',
+      head: hit.head ? hit.head.slice(0, 7) : '',
+      ...(hit.locked !== undefined ? { locked: hit.locked } : {}),
     }
-    const commonDir = real(resolve(cwd, common.stdout.trim()))
-    if (commonDir === real(resolve(top.stdout.trim(), '.git'))) return null
-    return { root: dirname(commonDir), branch: branch.stdout.trim() }
   } catch {
     return null
   }
+}
+
+/** Pid of the Claude Code session that wrote this lock reason ("claude session <name> (pid <n> start …)"), else null. */
+export function claudeLockPid(reason: string): number | null {
+  const m = /^claude session \S.* \(pid (\d+)(?: start [^)]*)?\)$/.exec(reason.trim())
+  return m ? Number(m[1]) : null
 }
 
 function pidAlive(pid: number): boolean {
@@ -273,7 +335,7 @@ export function createRunner(claude = 'claude', opts: RunnerOpts = {}): Runner {
         dropJobRecord(o.jobId)
       }
       // `claude rm` deletes a clean worktree and its branch; put it back so the session resumes in the same folder.
-      if (tree && !existsSync(o.cwd)) await restoreWorktree(tree, o.cwd, exec)
+      if (tree?.branch && !existsSync(o.cwd)) await restoreWorktree(tree, o.cwd, exec)
       const since = Date.now()
       const launched = await launchBg(restartArgs(o), o.cwd, o.name, since)
       const current = runningSessionId(await agents(), o.name, since) ?? launched.sessionId
@@ -297,21 +359,48 @@ export function createRunner(claude = 'claude', opts: RunnerOpts = {}): Runner {
       dropJobRecord(jobId)
       return true
     },
-    async closeWorktree(cwd, remove) {
+    async closeWorktree(cwd, remove, inUse) {
       const tree = await worktreeOf(cwd, exec)
-      if (!tree) return null
-      const state: WorktreeState = { path: cwd, branch: tree.branch, dirty: true, unpushed: 0, removed: false }
-      const status = await exec(['git', '-C', cwd, 'status', '--porcelain'], cwd, 30_000)
+      if (!tree?.path) return null
+      const path = tree.path
+      // Never act on the main working tree, whatever the recorded path said.
+      if (real(path) === real(tree.root)) return null
+      const state: WorktreeState = { path, branch: tree.branch, ...(tree.head ? { head: tree.head } : {}), dirty: true, unpushed: 0, removed: false }
+      const status = await exec(['git', '-C', path, 'status', '--porcelain'], path, 30_000)
       if (status.code !== 0) return state
       state.dirty = status.stdout.trim() !== ''
-      const ahead = await exec(['git', '-C', cwd, 'rev-list', '--count', 'HEAD', '--not', '--remotes'], cwd, 30_000)
+      const ahead = await exec(['git', '-C', path, 'rev-list', '--count', 'HEAD', '--not', '--remotes'], path, 30_000)
       // When git cannot tell, count it as unpushed so the worktree stays.
-      state.unpushed = ahead.code === 0 ? Number(ahead.stdout.trim()) || 0 : 1
+      state.unpushed = ahead.code === 0 && /^\d+$/.test(ahead.stdout.trim()) ? Number(ahead.stdout.trim()) : 1
       if (!remove || state.dirty || state.unpushed > 0) return state
+      if (inUse?.(path)) {
+        state.inUse = true
+        return state
+      }
+      let unlocked = false
+      if (tree.locked !== undefined) {
+        // Claude Code locks a worktree for its session. Lift only a lock whose process has exited.
+        const pid = claudeLockPid(tree.locked)
+        if (pid === null || alive(pid)) {
+          state.locked = tree.locked
+          return state
+        }
+        const un = await exec(['git', '-C', tree.root, 'worktree', 'unlock', path], tree.root, 30_000)
+        if (un.code !== 0) {
+          state.locked = tree.locked
+          return state
+        }
+        unlocked = true
+      }
       // Without --force, git refuses to remove a worktree with changes. The branch stays.
-      const rm = await exec(['git', '-C', tree.root, 'worktree', 'remove', cwd], tree.root, 30_000)
-      state.removed = rm.code === 0 && !existsSync(cwd)
-      if (!state.removed) log(`could not remove the worktree ${cwd}: ${(rm.stderr || rm.stdout).trim().split('\n').at(-1) ?? ''}`)
+      const rm = await exec(['git', '-C', tree.root, 'worktree', 'remove', path], tree.root, 30_000)
+      state.removed = rm.code === 0 && !existsSync(path)
+      if (!state.removed) {
+        state.refused = (rm.stderr || rm.stdout).trim().split('\n').at(-1) ?? ''
+        log(`could not remove the worktree ${path}: ${state.refused}`)
+        // Put the lock back as it was.
+        if (unlocked && existsSync(path)) await exec(['git', '-C', tree.root, 'worktree', 'lock', '--reason', tree.locked!, path], tree.root, 30_000)
+      }
       return state
     },
     async gitRoot(cwd) {

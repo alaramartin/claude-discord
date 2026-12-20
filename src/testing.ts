@@ -147,9 +147,11 @@ export function fakeRunner(
       calls.push({ fn: 'stop', opts: jobId })
       return true
     },
-    async closeWorktree(cwd, remove) {
-      calls.push({ fn: 'closeWorktree', opts: { cwd, remove } })
-      return hooks.closeWorktree ? hooks.closeWorktree(cwd, remove) : null
+    async closeWorktree(cwd, remove, inUse) {
+      const busy = remove && !!inUse?.(cwd)
+      calls.push({ fn: 'closeWorktree', opts: { cwd, remove: remove && !busy } })
+      const state = hooks.closeWorktree ? hooks.closeWorktree(cwd, remove && !busy) : null
+      return state && busy ? { ...state, removed: false, inUse: true } : state
     },
     async gitRoot(cwd) {
       return cwd

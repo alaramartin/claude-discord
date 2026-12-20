@@ -1,4 +1,4 @@
-import { existsSync, statSync } from 'fs'
+import { existsSync, realpathSync, statSync } from 'fs'
 import { randomUUID } from 'crypto'
 import { createActivity, SQUARE, type MessageRef } from './activity'
 import { turnSignal } from './turns'
@@ -15,9 +15,11 @@ import {
   classify,
   findTranscript,
   lastUuid,
+  latestWorktree,
   readEntries,
   sawDelivery,
   sawFold,
+  worktreeFromEntry,
   latestModel,
   readTail,
   Tailer,
@@ -577,6 +579,13 @@ export function createBridge(deps: BridgeDeps) {
     await chat.send(replyTo, `Renamed ${what} to ${r.name}.${r.leftOpen ? ' It could not be archived again; the owner can archive it in Discord.' : ''}`)
   }
 
+  const realPath = (path: string) => {
+    try {
+      return realpathSync(path)
+    } catch {
+      return path
+    }
+  }
   const within = (path: string, dir: string) => path === dir || path.startsWith(dir.endsWith('/') ? dir : `${dir}/`)
 
   /**
@@ -618,11 +627,15 @@ export function createBridge(deps: BridgeDeps) {
         stopFailed = !stopped
       }
       // A worktree that another linked session or a running Claude process works in stays.
-      const inUse =
-        headlessRunning.has(name) ||
-        registry.list().some((r) => r.name !== name && !r.closedAt && within(r.cwd, rec.cwd)) ||
-        liveSessions(claudeHome, deps.isAlive).some((s) => !!s.cwd && within(s.cwd, rec.cwd) && !(stopped && s.pid === proc?.pid))
-      const tree = await runner.closeWorktree(rec.cwd, stopped && !inUse).catch((err) => (log(`${name}: worktree: ${err instanceof Error ? err.message : err}`), null))
+      const inUse = (top: string) => {
+        const inside = (path: string) => within(path, top) || within(realPath(path), top)
+        return (
+          headlessRunning.has(name) ||
+          registry.list().some((r) => r.name !== name && !r.closedAt && (inside(r.cwd) || (!!r.worktree && inside(r.worktree)))) ||
+          liveSessions(claudeHome, deps.isAlive).some((s) => !!s.cwd && inside(s.cwd) && !(stopped && s.pid === proc?.pid))
+        )
+      }
+      const tree = await runner.closeWorktree(worktreeOfRecord(rec), stopped, inUse).catch((err) => (log(`${name}: worktree: ${err instanceof Error ? err.message : err}`), null))
       await chat.send(rec.threadId, closingNote({ rec, tree, host, stopFailed, extra })).catch(() => {})
       await chat.closeThread(rec.threadId).catch(() => {})
       log(`${name}: thread closed (session ${stopped ? 'stopped or not running' : `left in ${host}`}${tree ? `, worktree ${tree.removed ? 'removed' : 'kept'}, branch ${tree.branch} kept` : ''})`)
@@ -630,6 +643,23 @@ export function createBridge(deps: BridgeDeps) {
     } finally {
       closing.delete(name)
     }
+  }
+
+  /**
+   * The folder to look for a thread's worktree in: the one its transcript's worktree-state entries named,
+   * read from the transcript when the record has none, else the record's own folder. Git decides later
+   * whether it is a linked worktree.
+   */
+  function worktreeOfRecord(rec: SessionRecord): string {
+    if (rec.worktree) return rec.worktree
+    try {
+      const path = findTranscript(claudeHome, rec.claudeSessionId)
+      const found = path ? latestWorktree(readEntries(path), rec.claudeSessionId) : undefined
+      if (found) return found
+    } catch (err) {
+      log(`${rec.name}: reading the transcript for its worktree: ${err instanceof Error ? err.message : err}`)
+    }
+    return rec.cwd
   }
 
   /** A close asked for with `branch close` happens once the session is free, or after the timeout. */
@@ -708,6 +738,11 @@ export function createBridge(deps: BridgeDeps) {
       if (e.type === 'relocated' && typeof e.relocatedCwd === 'string' && e.relocatedCwd !== rec.cwd) {
         registry.update(rec.name, { cwd: e.relocatedCwd })
         log(`${rec.name}: session moved to ${e.relocatedCwd}`)
+      }
+      const tree = rec.kind === 'thread' ? worktreeFromEntry(e, rec.claudeSessionId) : undefined
+      if (tree !== undefined && (tree ?? undefined) !== registry.get(rec.name)?.worktree) {
+        registry.update(rec.name, { worktree: tree ?? undefined })
+        log(tree ? `${rec.name}: session works in the worktree ${tree}` : `${rec.name}: session left its worktree`)
       }
       if (!paused) activity.onEntry(rec.name, e, chatFor)
       const item = paused ? null : classify(e)

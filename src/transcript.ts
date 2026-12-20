@@ -181,6 +181,30 @@ export function lastUuid(entries: Entry[]): string | null {
   return null
 }
 
+/**
+ * What a "worktree-state" entry of this session says about its git worktree: the worktree's path, null
+ * when the entry has no worktree (the session left it), undefined for any other entry or another
+ * session's entry.
+ */
+export function worktreeFromEntry(e: Entry, sessionId: string): string | null | undefined {
+  if (e?.type !== 'worktree-state' || !('worktreeSession' in e)) return undefined
+  const w = e.worktreeSession
+  const owner = (w && typeof w === 'object' && typeof w.sessionId === 'string' ? w.sessionId : null) ?? e.sessionId
+  if (owner !== sessionId) return undefined
+  if (w === null) return null
+  return typeof w?.worktreePath === 'string' && w.worktreePath ? w.worktreePath : undefined
+}
+
+/** The worktree a session's latest worktree-state entry names: a path, null when it left, undefined when none says. */
+export function latestWorktree(entries: Entry[], sessionId: string): string | null | undefined {
+  let found: string | null | undefined
+  for (const e of entries) {
+    const w = worktreeFromEntry(e, sessionId)
+    if (w !== undefined) found = w
+  }
+  return found
+}
+
 /** Title and cwd from a transcript: the latest custom or AI title, else the last prompt. */
 export function transcriptInfo(entries: Entry[]): { title?: string; cwd?: string } {
   let title: string | undefined

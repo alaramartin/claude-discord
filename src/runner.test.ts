@@ -166,3 +166,16 @@ describe('restart against a fake claude', () => {
     expect(f.notes.join('\n')).toContain('removing stale job record dddd4444')
   })
 })
+
+test('worktree list and Claude lock reasons', async () => {
+  const { parseWorktreeList, claudeLockPid } = await import('./runner')
+  const text = 'worktree /r\nHEAD aaa\nbranch refs/heads/main\n\nworktree /r/.claude/worktrees/x\nHEAD bbb\ndetached\nlocked claude session x (pid 8443 start Fri Dec 18 01:01:25 2026)\n\nworktree /r/w\nHEAD ccc\nbranch refs/heads/w\nlocked\n'
+  expect(parseWorktreeList(text)).toEqual([
+    { path: '/r', head: 'aaa', branch: 'main' },
+    { path: '/r/.claude/worktrees/x', head: 'bbb', locked: 'claude session x (pid 8443 start Fri Dec 18 01:01:25 2026)' },
+    { path: '/r/w', head: 'ccc', branch: 'w', locked: '' },
+  ])
+  expect(claudeLockPid('claude session dining-menus (pid 8443 start Fri Dec 18 01:01:25 2026)')).toBe(8443)
+  expect(claudeLockPid('')).toBeNull()
+  expect(claudeLockPid('on a USB disk (pid 1)')).toBeNull()
+})

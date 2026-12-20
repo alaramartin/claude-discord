@@ -16,6 +16,11 @@ export type SessionRecord = {
   /** Thread: the project session's name. */
   parent?: string
   cwd: string
+  /**
+   * Thread only: the git worktree the session works in, from its transcript's worktree-state entries.
+   * A session started with `-w` keeps the folder it was started from as `cwd` and works here.
+   */
+  worktree?: string
   /** The Claude Code session id this record is linked to. */
   claudeSessionId: string
   /** Project: its channel. Thread: the parent's channel. */
@@ -253,6 +258,7 @@ function normalize(r: SessionRecord): SessionRecord {
     members: Array.isArray(r.members) ? r.members.filter((m) => typeof m === 'string') : [],
     paused: r.paused === true,
     permissionMode: PERMISSION_MODES.includes(r.permissionMode) ? r.permissionMode : 'auto',
+    ...(r.worktree !== undefined && (typeof r.worktree !== 'string' || !r.worktree) ? { worktree: undefined } : {}),
   }
 }
 

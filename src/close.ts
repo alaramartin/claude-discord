@@ -69,10 +69,19 @@ export function renameFailure(r: Exclude<RenameResult, { ok: true }>): string {
 /** The note posted in a thread as it closes. */
 export function closingNote(o: { rec: SessionRecord; tree: WorktreeState | null; host: Host; stopFailed?: boolean; extra?: string[] }): string {
   const { tree } = o
-  const lines = [tree ? `Closing this thread. The branch ${tree.branch} is kept.` : `Closing this thread (${o.rec.name}).`]
+  const lines = [
+    !tree
+      ? `Closing this thread (${o.rec.name}).`
+      : tree.branch
+        ? `Closing this thread. The branch ${tree.branch} is kept.`
+        : `Closing this thread. Its worktree had no branch checked out${tree.head ? ` (it was at commit ${tree.head})` : ''}.`,
+  ]
   if (tree?.removed) lines.push('Its worktree had nothing uncommitted or unpushed and was removed.')
   else if (tree?.dirty) lines.push(`Warning: the worktree at ${tree.path} has uncommitted changes. It was left in place.`)
   else if (tree && tree.unpushed > 0) lines.push(`The worktree at ${tree.path} has ${tree.unpushed} commit(s) not pushed anywhere. It was left in place.`)
+  else if (tree?.inUse) lines.push(`Another session works in the worktree at ${tree.path}, so it was left in place.`)
+  else if (tree?.locked !== undefined) lines.push(`The worktree at ${tree.path} is locked${tree.locked ? ` (${tree.locked})` : ''}. It was left in place.`)
+  else if (tree?.refused !== undefined) lines.push(`Git did not remove the worktree at ${tree.path}${tree.refused ? ` (${tree.refused})` : ''}. It was left in place.`)
   else if (tree) lines.push(`The worktree at ${tree.path} was left in place.`)
   if (o.stopFailed) lines.push('Its background session did not stop; the owner can stop it on their computer.')
   else if (o.host === 'desktop' || o.host === 'terminal') lines.push(`Its session is still open in ${HOST_LABEL[o.host]} and no longer gets messages from Discord.`)
