@@ -19,7 +19,7 @@ This is an unofficial tool. Anthropic and Discord did not make it and do not sup
 
 ## How it works
 
-One process on your Mac, the bridge, stays connected to Discord with the bot's token. For each linked session it reads the session's transcript and posts the prompts you type and Claude's turn-ending replies to the session's channel. Messages from the channel go to the session one at a time. If the session is running, in the desktop app, a terminal or the background, the message goes in through its inbox. If nothing is running, the bridge runs one `claude -p --resume` turn. Either way the turn is added to the same conversation.
+One process on your Mac, the bridge, stays connected to Discord with the bot's token. For each linked session it reads the session's transcript and posts the prompts you type and Claude's turn-ending replies to the session's channel. Messages from the channel go to the session one at a time. If the session is running, in the desktop app, a terminal or the background, the message goes in through its inbox. If nothing is running and the session is a background session with a Claude Code job record, the bridge starts it again with the message as its prompt, so the Claude app's "needs input" mark clears when the turn ends. Any other session with nothing running gets one `claude -p --resume` turn. Every way, the turn is added to the same conversation.
 
 Messages reach Claude with a label in front, such as `[Discord #site · Ana (member)] can you check the tests?`, so Claude knows who wrote what. Only Claude's final replies and files it sends are posted. Tool calls, their output and Claude's thinking stay on the Mac.
 

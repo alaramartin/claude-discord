@@ -30,6 +30,22 @@ export type StartOpts = Settings & {
   prompt: string
 }
 export type RestartOpts = Settings & { jobId: string; sessionId: string; cwd: string; name: string; prompt: string }
+/** Start a stopped background session again with one prompt. It runs with the options saved in its job record. */
+export type WakeOpts = { sessionId: string; cwd: string; prompt: string }
+export type WakeResult = {
+  /** Exit code of `claude --bg`. */
+  code: number
+  /** True when `claude --bg` was killed for taking too long; it may have started the session anyway. */
+  timedOut: boolean
+  /** The job id `claude --bg` printed, when it printed one. */
+  jobId: string | null
+  /** Session id running under that job id, when `claude agents` showed it. */
+  sessionId: string | null
+  /** Claude Code said it started a copy under another id instead of continuing the session. */
+  copy: boolean
+  /** Last line of the output, for the log. */
+  detail: string
+}
 
 /** The `claude` CLI recipes the bridge and CLI use. Tests replace it with a fake. */
 export type Runner = {
@@ -44,6 +60,12 @@ export type Runner = {
    * is running under the session's name afterwards, which can differ from the one it was given.
    */
   restart(opts: RestartOpts): Promise<{ sessionId: string; jobId: string }>
+  /**
+   * Continue a background session that has a job record and no process, with `prompt` as its next
+   * turn, in the job's own process. Rejects only when `claude` could not be run at all, so nothing
+   * started; every other outcome comes back for the caller to check.
+   */
+  wake(opts: WakeOpts): Promise<WakeResult>
   /** Stop and remove a background session. */
   remove(jobId: string): Promise<void>
   /**
@@ -101,6 +123,36 @@ export function restartArgs(o: RestartOpts): string[] {
   return ['--bg', '--resume', o.sessionId, '-n', o.name, ...settingsArgs(o), '--', o.prompt]
 }
 
+/**
+ * `claude --bg --resume <id> -- <prompt>` with no other flags. Claude Code then continues the job under
+ * the same session id and job record, with the options saved in it. Any flag makes it start a copy.
+ */
+export function wakeArgs(o: WakeOpts): string[] {
+  return ['--bg', '--resume', o.sessionId, '--', o.prompt]
+}
+
+/** Flags a job record may have saved for the bridge to start it again: the ones the bridge itself passes. */
+const WAKE_FLAGS = new Set(['-n', '--name', '--model', '--effort', '--permission-mode'])
+
+/**
+ * Whether starting this job again with its saved options gives the record's settings: the same
+ * permission mode, and the record's model and effort wherever the record names one. False when the job
+ * saved no options, or any option other than name, model, effort and permission mode.
+ */
+export function savedOptionsFit(flags: unknown, s: Settings): boolean {
+  if (!Array.isArray(flags) || flags.length % 2 !== 0) return false
+  const saved = new Map<string, string>()
+  for (let i = 0; i < flags.length; i += 2) {
+    const [k, v] = [flags[i], flags[i + 1]]
+    if (typeof k !== 'string' || typeof v !== 'string' || !WAKE_FLAGS.has(k)) return false
+    saved.set(k, v)
+  }
+  if (saved.get('--permission-mode') !== CLI_PERMISSION_MODE[s.mode]) return false
+  if (s.model && saved.get('--model') !== s.model) return false
+  if (s.effort && saved.get('--effort') !== s.effort) return false
+  return true
+}
+
 /** The 8-character job id from `claude --bg` output ("backgrounded · <id> · <name>"). */
 export function parseJobId(stdout: string): string | null {
   return /backgrounded\s+\S+\s+([0-9a-f]{8})\b/.exec(stdout)?.[1] ?? null
@@ -116,20 +168,21 @@ export function runningSessionId(agents: Agent[], name: string, since: number): 
 
 export type Agent = { id?: string; sessionId?: string; name?: string; cwd?: string; state?: string; status?: string; startedAt?: number }
 
-export type ExecResult = { code: number; stdout: string; stderr: string }
+export type ExecResult = { code: number; stdout: string; stderr: string; /** Killed for running past its time limit. */ timedOut?: boolean }
 export type Exec = (cmd: string[], cwd: string, timeoutMs?: number) => Promise<ExecResult>
 
 /** Run a command and collect its output. */
 export async function run(cmd: string[], cwd: string, timeoutMs = 120_000): Promise<ExecResult> {
   const proc = Bun.spawn(cmd, { cwd, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
-  const timer = setTimeout(() => proc.kill(), timeoutMs)
+  let timedOut = false
+  const timer = setTimeout(() => ((timedOut = true), proc.kill()), timeoutMs)
   const [stdout, stderr, code] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
     proc.exited,
   ])
   clearTimeout(timer)
-  return { code, stdout, stderr }
+  return { code, stdout, stderr, ...(timedOut ? { timedOut } : {}) }
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -235,7 +288,17 @@ export async function worktreeOf(cwd: string, exec: Exec = run): Promise<Worktre
 }
 
 /** What a background job's `<claudeHome>/jobs/<id>/state.json` says about it. */
-export type JobRecord = { id: string; sessionId?: string; resumeSessionId?: string; cwd?: string; worktreePath?: string; worktreeBranch?: string; state?: string }
+export type JobRecord = {
+  id: string
+  sessionId?: string
+  resumeSessionId?: string
+  cwd?: string
+  worktreePath?: string
+  worktreeBranch?: string
+  state?: string
+  /** The options Claude Code starts the job with again, as saved in the record. */
+  respawnFlags?: unknown
+}
 
 /** The background job records whose session id (or the session they resume) is one of `sessionIds`. */
 export function jobsOfSession(claudeHome: string, sessionIds: string[]): JobRecord[] {
@@ -253,7 +316,7 @@ export function jobsOfSession(claudeHome: string, sessionIds: string[]): JobReco
     try {
       const d = JSON.parse(readFileSync(join(dir, id, 'state.json'), 'utf8')) as Record<string, unknown>
       const str = (k: string) => (typeof d[k] === 'string' && d[k] ? (d[k] as string) : undefined)
-      const job: JobRecord = { id, sessionId: str('sessionId'), resumeSessionId: str('resumeSessionId'), cwd: str('cwd'), worktreePath: str('worktreePath'), worktreeBranch: str('worktreeBranch'), state: str('state') }
+      const job: JobRecord = { id, sessionId: str('sessionId'), resumeSessionId: str('resumeSessionId'), cwd: str('cwd'), worktreePath: str('worktreePath'), worktreeBranch: str('worktreeBranch'), state: str('state'), respawnFlags: d.respawnFlags }
       if ((job.sessionId && ids.has(job.sessionId)) || (job.resumeSessionId && ids.has(job.resumeSessionId))) out.push(job)
     } catch {}
   }
@@ -422,6 +485,17 @@ export function createRunner(claude = 'claude', opts: RunnerOpts = {}): Runner {
         }
       }
       return { sessionId: current, jobId: launched.jobId }
+    },
+    async wake(o) {
+      const r = await exec([claude, ...wakeArgs(o)], o.cwd, 60_000)
+      const out = `${r.stdout}\n${r.stderr}`
+      const jobId = parseJobId(out)
+      let sessionId: string | null = null
+      for (let i = 0; jobId && !r.timedOut && r.code === 0 && i < 20 && !sessionId; i++) {
+        sessionId = (await agents()).find((a) => a.id === jobId && a.sessionId)?.sessionId ?? null
+        if (!sessionId) await wait(500)
+      }
+      return { code: r.code, timedOut: !!r.timedOut, jobId, sessionId, copy: /started a copy/i.test(out), detail: lastLine(r) }
     },
     async remove(jobId) {
       await exec([claude, 'stop', jobId], here(), 30_000)

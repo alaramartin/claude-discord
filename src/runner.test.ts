@@ -3,7 +3,7 @@ import { describe } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { createRunner, forkArgs, headlessArgs, parseJobId, restartArgs, runningSessionId, type Exec } from './runner'
+import { createRunner, forkArgs, headlessArgs, parseJobId, restartArgs, runningSessionId, savedOptionsFit, wakeArgs, type Exec } from './runner'
 import { plistText } from './launchd'
 
 test('headless turn', () => {
@@ -25,6 +25,59 @@ test('restart resumes the same session id', () => {
   expect(restartArgs({ jobId: 'j', sessionId: 'S', cwd: '/w', name: 'n', mode: 'plan', prompt: 'p' })).toEqual([
     '--bg', '--resume', 'S', '-n', 'n', '--permission-mode', 'plan', '--', 'p',
   ])
+})
+
+test('waking a stopped job passes no flags, so Claude Code continues the same job with its saved options', () => {
+  expect(wakeArgs({ sessionId: 'S', cwd: '/w', prompt: '[Discord #a · b (owner)] hi' })).toEqual(['--bg', '--resume', 'S', '--', '[Discord #a · b (owner)] hi'])
+})
+
+describe('whether a job may be started again with its saved options', () => {
+  const flags = ['-n', 'proj--x', '--permission-mode', 'auto', '--model', 'claude-opus-5-5']
+  test('same permission mode, and the model and effort the record names', () => {
+    expect(savedOptionsFit(flags, { mode: 'auto', model: 'claude-opus-5-5' })).toBe(true)
+    expect(savedOptionsFit(flags, { mode: 'auto' })).toBe(true)
+    expect(savedOptionsFit([...flags, '--effort', 'high'], { mode: 'auto' })).toBe(true)
+    expect(savedOptionsFit(['--permission-mode', 'default'], { mode: 'manual' })).toBe(true)
+  })
+  test('another permission mode, model or effort: no', () => {
+    expect(savedOptionsFit(flags, { mode: 'plan' })).toBe(false)
+    expect(savedOptionsFit(flags, { mode: 'auto', model: 'haiku' })).toBe(false)
+    expect(savedOptionsFit(flags, { mode: 'auto', effort: 'low' })).toBe(false)
+    expect(savedOptionsFit(['-n', 'x'], { mode: 'auto' })).toBe(false)
+  })
+  test('anything else saved, or nothing saved: no', () => {
+    expect(savedOptionsFit([...flags, '--dangerously-skip-permissions', 'x'], { mode: 'auto' })).toBe(false)
+    expect(savedOptionsFit(['--permission-mode', 'bypassPermissions'], { mode: 'auto' })).toBe(false)
+    expect(savedOptionsFit([...flags, '--add-dir', '/'], { mode: 'auto' })).toBe(false)
+    expect(savedOptionsFit([...flags, '--verbose'], { mode: 'auto' })).toBe(false)
+    expect(savedOptionsFit(undefined, { mode: 'auto' })).toBe(false)
+  })
+})
+
+describe('wake', () => {
+  const runnerWith = (r: { code: number; stdout: string; stderr?: string; timedOut?: boolean }, agents: object[] = []) => {
+    const cmds: string[][] = []
+    const exec: Exec = async (cmd) => {
+      cmds.push(cmd)
+      if (cmd[1] === 'agents') return { code: 0, stdout: JSON.stringify(agents), stderr: '' }
+      return { stderr: '', ...r }
+    }
+    return { runner: createRunner('claude', { exec, sleep: async () => {} }), cmds }
+  }
+  test('the same job continues', async () => {
+    const t = runnerWith({ code: 0, stdout: 'backgrounded · 67618f61 · proj--x\n', stderr: 'note: woke session 67618f61 with its saved options (-n, --permission-mode, --model).' }, [{ id: '67618f61', sessionId: 'S' }])
+    const r = await t.runner.wake({ sessionId: 'S', cwd: '/w', prompt: 'p' })
+    expect(r).toMatchObject({ code: 0, timedOut: false, jobId: '67618f61', sessionId: 'S', copy: false })
+    expect(t.cmds[0]).toEqual(['claude', '--bg', '--resume', 'S', '--', 'p'])
+  })
+  test('a copy is reported with its own ids', async () => {
+    const t = runnerWith({ code: 0, stdout: 'note: session d9f67057 is already running in the background, so this started a copy as b03b4fd8.\nbackgrounded · b03b4fd8 · proj--x\n' }, [{ id: 'b03b4fd8', sessionId: 'S2' }])
+    expect(await t.runner.wake({ sessionId: 'S', cwd: '/w', prompt: 'p' })).toMatchObject({ jobId: 'b03b4fd8', sessionId: 'S2', copy: true })
+  })
+  test('a failure or a timeout comes back without a throw', async () => {
+    expect(await runnerWith({ code: 1, stdout: '', stderr: 'Workspace not trusted.' }).runner.wake({ sessionId: 'S', cwd: '/w', prompt: 'p' })).toMatchObject({ code: 1, timedOut: false, jobId: null, detail: 'Workspace not trusted.' })
+    expect(await runnerWith({ code: 143, stdout: 'Starting background service…', timedOut: true }).runner.wake({ sessionId: 'S', cwd: '/w', prompt: 'p' })).toMatchObject({ timedOut: true, jobId: null })
+  })
 })
 
 test('parseJobId', () => {

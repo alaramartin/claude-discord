@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { join } from 'path'
-import { appendFileSync, mkdirSync, renameSync } from 'fs'
-import { cleanName, createBridge, formatInbound, loggedChat, neutralise, sessionFree, WAITING_NOTICE, type ChatMessage } from './bridge'
+import { appendFileSync, mkdirSync, renameSync, writeFileSync } from 'fs'
+import { cleanName, createBridge, formatInbound, loggedChat, neutralise, NOT_PICKED_UP, sessionFree, WAITING_NOTICE, type ChatMessage } from './bridge'
 import { openRegistry, type Registry } from './registry'
 import { entry, fakeChat, fakeClaudeHome, fakeRunner, record, tempDir } from './testing'
 import { ALREADY_CONNECTED, CUT_OFF_CONFIRMATION, NOT_OWNER, RECONNECTED } from './control'
@@ -497,5 +497,193 @@ describe('outbound mirroring', () => {
     home.append(SID, [entry.reply('nobody hears this')])
     await t.bridge.poll()
     expect(t.posted).toEqual([])
+  })
+})
+
+describe('a stopped background session with a job record', () => {
+  const JOB = SID.slice(0, 8)
+  const TEXT = '[Discord #proj · Owen (owner)] hello'
+  const AUTO = ['-n', 'proj', '--permission-mode', 'auto']
+
+  function job(id: string, sessionId: string, extra: object = {}) {
+    mkdirSync(join(home.root, 'jobs', id), { recursive: true })
+    writeFileSync(join(home.root, 'jobs', id, 'state.json'), JSON.stringify({ state: 'blocked', needs: 'foo or bar?', sessionId, resumeSessionId: sessionId, cwd: '/work/main', respawnFlags: AUTO, ...extra }))
+  }
+
+  /** The session's process as Claude Code starts it: it registers, then writes the turn for its prompt. */
+  function wakes(sessionId = SID, jobId = JOB) {
+    return (o: { prompt: string }) => {
+      home.live({ pid: 5151, sessionId, cwd: '/work/demo', name: 'proj', kind: 'bg', status: 'idle', jobId, messagingSocketPath: '/tmp/none.sock' })
+      home.append(sessionId, [entry.prompt(o.prompt), entry.reply('answered'), entry.stopHooks(), entry.turnEnd()])
+      return {}
+    }
+  }
+
+  function setupWake(hooks: Parameters<typeof fakeRunner>[0] = {}, o: { grace?: number } = {}) {
+    const { chat, posted, reactions } = fakeChat({ C1: 'proj', T1: 'fix' })
+    const { runner, calls } = fakeRunner(hooks)
+    const injected: string[] = []
+    const bridge = createBridge({
+      registry: reg,
+      claudeHome: home.root,
+      runner,
+      chat,
+      isAlive: () => true,
+      pollMs: 5,
+      deliveryTimeoutMs: 100,
+      wakeGraceMs: o.grace ?? 50,
+      inject: async (_sock, text, id) => {
+        injected.push(text)
+        home.append(SID, [entry.peer(text, id), entry.reply('via inbox'), entry.turnEnd()])
+        return id
+      },
+    })
+    return { bridge, posted, reactions, calls, injected }
+  }
+
+  const fns = (calls: { fn: string }[]) => calls.map((c) => c.fn)
+
+  test('the message starts the job again as its prompt; the reply reaches Discord; the next one goes to the inbox', async () => {
+    job(JOB, SID)
+    const t = setupWake({ wake: wakes() })
+    await t.bridge.poll()
+    await t.bridge.handleMessage(msg({}))
+    await t.bridge.idle()
+    expect(t.calls).toEqual([{ fn: 'wake', opts: { sessionId: SID, cwd: '/work/main', prompt: TEXT } }])
+    expect(t.reactions.get('m1')).toEqual(['🟩'])
+    await t.bridge.poll()
+    // The prompt itself is not posted; the reply is, in the chat the message came from.
+    expect(t.posted).toEqual([{ chatId: 'C1', text: 'answered' }])
+
+    await t.bridge.handleMessage(msg({ id: 'm2', content: 'again' }))
+    await t.bridge.idle()
+    expect(fns(t.calls)).toEqual(['wake'])
+    expect(t.injected).toEqual(['[Discord #proj · Owen (owner)] again'])
+  })
+
+  test('the label and text are the ones a headless turn gets, for members too', async () => {
+    job(JOB, SID)
+    const t = setupWake({ wake: wakes() })
+    await t.bridge.handleMessage(msg({ authorId: 'M1', authorName: 'Ana', content: 'see this' }))
+    await t.bridge.idle()
+    expect((t.calls[0].opts as { prompt: string }).prompt).toBe('[Discord #proj · Ana (member)] see this')
+  })
+
+  test('a live background process gets the message through its inbox, without starting anything', async () => {
+    job(JOB, SID)
+    home.live({ pid: 4242, sessionId: SID, cwd: '/work/demo', name: 'proj', kind: 'bg', status: 'idle', jobId: JOB, messagingSocketPath: '/tmp/none.sock' })
+    const t = setupWake({ wake: wakes() })
+    await t.bridge.handleMessage(msg({}))
+    await t.bridge.idle()
+    expect(t.calls).toEqual([])
+    expect(t.injected).toEqual([TEXT])
+  })
+
+  test('no job record: one headless turn', async () => {
+    const t = setupWake({ wake: wakes() })
+    await t.bridge.handleMessage(msg({}))
+    await t.bridge.idle()
+    expect(fns(t.calls)).toEqual(['headless'])
+  })
+
+  test('saved options other than the record settings: one headless turn, so the record settings apply', async () => {
+    job(JOB, SID, { respawnFlags: ['-n', 'proj', '--permission-mode', 'default'] })
+    const t = setupWake({ wake: wakes() })
+    await t.bridge.handleMessage(msg({}))
+    await t.bridge.idle()
+    expect(fns(t.calls)).toEqual(['headless'])
+  })
+
+  test('claude fails and nothing starts: one headless turn, never two deliveries', async () => {
+    job(JOB, SID)
+    const t = setupWake({ wake: () => ({ code: 1, jobId: null, sessionId: null, detail: 'Workspace not trusted' }) })
+    await t.bridge.handleMessage(msg({}))
+    await t.bridge.idle()
+    expect(fns(t.calls)).toEqual(['wake', 'headless'])
+    expect((t.calls[1].opts as { prompt: string }).prompt).toBe(TEXT)
+  })
+
+  test('claude cannot be run at all: one headless turn', async () => {
+    job(JOB, SID)
+    const t = setupWake({ wake: () => Promise.reject(new Error('spawn ENOENT')) })
+    await t.bridge.handleMessage(msg({}))
+    await t.bridge.idle()
+    expect(fns(t.calls)).toEqual(['wake', 'headless'])
+  })
+
+  test('claude fails but the session started anyway: no headless turn', async () => {
+    job(JOB, SID)
+    const t = setupWake({ wake: (o) => (wakes()(o), { code: 1, jobId: null, sessionId: null }) })
+    await t.bridge.handleMessage(msg({}))
+    await t.bridge.idle()
+    expect(fns(t.calls)).toEqual(['wake'])
+    expect(t.reactions.get('m1')).toEqual(['🟩'])
+  })
+
+  test('claude may have started it (timed out, or said so) but the message never shows up: marked failed, not sent again', async () => {
+    for (const r of [{ code: 143, timedOut: true, jobId: null }, { code: 0 }]) {
+      job(JOB, SID)
+      const t = setupWake({ wake: () => r })
+      await t.bridge.handleMessage(msg({}))
+      await t.bridge.idle()
+      expect(fns(t.calls)).toEqual(['wake'])
+      expect(t.reactions.get('m1')).toEqual(['🟥'])
+      expect(t.posted.map((p) => p.text)).toEqual([NOT_PICKED_UP])
+    }
+  })
+
+  test('the process exits before the turn ends: marked failed, not sent again', async () => {
+    job(JOB, SID)
+    let alive = true
+    const { chat, reactions } = fakeChat({ C1: 'proj' })
+    const { runner, calls } = fakeRunner({
+      wake: (o) => {
+        home.live({ pid: 5151, sessionId: SID, cwd: '/work/demo', name: 'proj', kind: 'bg', status: 'busy', jobId: JOB })
+        home.append(SID, [entry.prompt(o.prompt)])
+        setTimeout(() => (alive = false), 30)
+        return {}
+      },
+    })
+    const bridge = createBridge({ registry: reg, claudeHome: home.root, runner, chat, isAlive: () => alive, pollMs: 5, deliveryTimeoutMs: 100, wakeGraceMs: 50 })
+    await bridge.handleMessage(msg({}))
+    await bridge.idle()
+    expect(fns(calls)).toEqual(['wake'])
+    expect(reactions.get('m1')).toEqual(['🟥'])
+  })
+
+  test('messages wait their turn: the second goes in only after the started turn ends', async () => {
+    job(JOB, SID)
+    const order: string[] = []
+    const t = setupWake({
+      wake: (o) => {
+        home.live({ pid: 5151, sessionId: SID, cwd: '/work/demo', name: 'proj', kind: 'bg', status: 'busy', jobId: JOB, messagingSocketPath: '/tmp/none.sock' })
+        home.append(SID, [entry.prompt(o.prompt)])
+        setTimeout(() => {
+          order.push('turn ended')
+          home.append(SID, [entry.reply('first answer'), entry.stopHooks()])
+          home.live({ pid: 5151, sessionId: SID, cwd: '/work/demo', name: 'proj', kind: 'bg', status: 'idle', jobId: JOB, messagingSocketPath: '/tmp/none.sock' })
+        }, 60)
+        return {}
+      },
+    })
+    await t.bridge.handleMessage(msg({ content: 'one' }))
+    await t.bridge.handleMessage(msg({ id: 'm2', content: 'two' }))
+    await t.bridge.idle()
+    order.push(...t.injected)
+    expect(fns(t.calls)).toEqual(['wake'])
+    expect(order).toEqual(['turn ended', '[Discord #proj · Owen (owner)] two'])
+  })
+
+  test('claude starts a copy under a new id: the record follows it and the old job record is cleared', async () => {
+    const NEW = 'bbbbbbbb-0000-4000-8000-000000000009'
+    job(JOB, SID)
+    home.write(NEW, [])
+    const t = setupWake({ wake: (o) => (wakes(NEW, 'bbbbbbbb')(o), { jobId: 'bbbbbbbb', sessionId: NEW, copy: true }) })
+    await t.bridge.handleMessage(msg({}))
+    await t.bridge.idle()
+    expect(reg.get('proj')!.claudeSessionId).toBe(NEW)
+    expect(t.calls.filter((c) => c.fn === 'clearJob')).toEqual([{ fn: 'clearJob', opts: { jobId: JOB, worktreeGone: false } }])
+    expect(fns(t.calls)).not.toContain('headless')
+    expect(t.reactions.get('m1')).toEqual(['🟩'])
   })
 })

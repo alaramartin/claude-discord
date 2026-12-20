@@ -6,7 +6,7 @@ import type { ChatPort } from './bridge'
 import { findTranscript } from './transcript'
 import type { DiscordApi, ListedMessage, Member, RenameResult } from './discord-api'
 import { compareIds } from './tasks'
-import type { ForkOpts, HeadlessOpts, RestartOpts, Runner, StartOpts, WorktreeState } from './runner'
+import type { ForkOpts, HeadlessOpts, RestartOpts, Runner, StartOpts, WakeOpts, WakeResult, WorktreeState } from './runner'
 import type { LiveSession } from './inbox'
 import type { SessionRecord } from './registry'
 
@@ -119,6 +119,7 @@ export function fakeRunner(
     fork: (o: ForkOpts) => { sessionId: string; jobId: string; cwd: string }
     start: (o: StartOpts) => { sessionId: string; jobId: string; cwd: string } | Promise<{ sessionId: string; jobId: string; cwd: string }>
     restart: (o: RestartOpts) => { sessionId: string; jobId: string }
+    wake: (o: WakeOpts) => Partial<WakeResult> | Promise<Partial<WakeResult>>
     closeWorktree: (cwd: string, remove: boolean) => WorktreeState | null
     clearJob: (jobId: string, o: { worktreeGone: boolean; branch?: { repo: string; name: string } }) => 'removed' | 'dropped' | 'none'
   }> = {},
@@ -140,6 +141,11 @@ export function fakeRunner(
     async restart(o: RestartOpts) {
       calls.push({ fn: 'restart', opts: o })
       return hooks.restart?.(o) ?? { sessionId: o.sessionId, jobId: o.jobId }
+    },
+    async wake(o: WakeOpts) {
+      calls.push({ fn: 'wake', opts: o })
+      const r = (await hooks.wake?.(o)) ?? {}
+      return { code: 0, timedOut: false, jobId: o.sessionId.slice(0, 8), sessionId: o.sessionId, copy: false, detail: '', ...r }
     },
     async remove(jobId) {
       calls.push({ fn: 'remove', opts: jobId })

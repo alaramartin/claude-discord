@@ -13,8 +13,10 @@ export type TurnSignal =
 
 /**
  * Turn boundaries in a transcript.
- * Start: a prompt typed by the owner, a peer message (carries our msg_id), or the user entry a
- * headless `claude -p` turn writes (no origin, text starting with a claude-discord prefix).
+ * Start: a prompt typed by the owner, a peer message (carries our msg_id), or the user entry of a turn
+ * the bridge started without the inbox, text starting with a claude-discord prefix. A headless
+ * `claude -p` turn writes it with no origin; a background session started with the message as its
+ * prompt writes it with origin "human".
  * End: the `system` entry `turn_duration` (written after every interactive turn) or
  * `stop_hook_summary` (written after every turn, headless ones included). The bridge also ends a
  * turn when the next one starts and when the session goes idle or exits without either entry.
@@ -25,13 +27,11 @@ export function turnSignal(e: Entry): TurnSignal {
   const content = e.message?.content
   if (Array.isArray(content) && content.some((b: any) => b?.type === 'tool_result')) return null
   if (e.origin?.kind === 'peer' && typeof e.origin.msg_id === 'string') return { start: 'peer', msgId: e.origin.msg_id }
-  if (e.origin?.kind === 'human' && !e.isMeta) return { start: 'local' }
   if (e.origin?.kind === 'task-notification') return { start: 'other' }
-  if (!e.origin && !e.isMeta) {
-    const text = typeof content === 'string' ? content : Array.isArray(content) ? content.map((b: any) => b?.text ?? '').join('') : ''
-    if (text.startsWith(DISCORD_PREFIX) || text.startsWith(TOOL_PREFIX)) return { start: 'headless' }
-  }
-  return null
+  if (e.isMeta || (e.origin && e.origin.kind !== 'human')) return null
+  const text = typeof content === 'string' ? content : Array.isArray(content) ? content.map((b: any) => b?.text ?? '').join('') : ''
+  if (text.startsWith(DISCORD_PREFIX) || text.startsWith(TOOL_PREFIX)) return { start: 'headless' }
+  return e.origin ? { start: 'local' } : null
 }
 
 const FILE_ACTIONS: Record<string, string> = {

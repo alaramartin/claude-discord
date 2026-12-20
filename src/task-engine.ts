@@ -688,18 +688,9 @@ export function createTaskEngine(deps: TaskEngineDeps) {
       }
       tasks.update(t.id, (x) => (x.attempts = attempts))
       say(t, 'The session stopped before the task was finished. Starting it again.')
-      void runner
-        .restart({
-          jobId: t.jobId,
-          sessionId: t.sessionId!,
-          cwd: rec.cwd,
-          name: rec.name,
-          model: rec.model,
-          effort: rec.effort,
-          mode: 'auto',
-          prompt: `${TOOL_PREFIX} Your session stopped before the task was finished. Carry on from where you were.`,
-        })
-        .catch(fail(`task ${t.id}: restart`))
+      // Delivered like any message to a stopped session: its job starts again in its own worktree with
+      // its saved options, or a headless turn runs when it has no job record.
+      bridge.tell(session, `${TOOL_PREFIX} Your session stopped before the task was finished. Carry on from where you were.`)
       return
     }
     if (!t.nudged) {

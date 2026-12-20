@@ -433,6 +433,10 @@ describe('progress schedule', () => {
     expect(turnSignal(entry.peer('x', 'id1'))).toEqual({ start: 'peer', msgId: 'id1' })
     expect(turnSignal(entry.prompt('x'))).toEqual({ start: 'local' })
     expect(turnSignal(entry.headless('[Discord #a · b (owner)] x'))).toEqual({ start: 'headless' })
+    // A stopped background session started with the message as its prompt records it with origin "human".
+    expect(turnSignal(entry.prompt('[Discord #a · b (owner)] x'))).toEqual({ start: 'headless' })
+    expect(turnSignal(entry.prompt('[claude-discord] carry on'))).toEqual({ start: 'headless' })
+    expect(turnSignal(entry.prompt('[Discord #a · b (owner)] x', { isMeta: true }))).toBeNull()
     expect(turnSignal({ type: 'user', uuid: 'n', origin: { kind: 'task-notification' }, message: { content: '<task-notification>' } })).toEqual({ start: 'other' })
     expect(turnSignal({ type: 'user', uuid: 'r', message: { content: [{ type: 'tool_result', content: 'x' }] } })).toBeNull()
     expect(turnSignal(entry.reply('x'))).toBeNull()

@@ -9,7 +9,7 @@ import { cleanName, neutralise } from './label'
 import { chunk, MAX_CHUNK_LIMIT } from './format'
 import { route, isPaused, projectRecord } from './routing'
 import { setProjectPaused, type Registry, type SessionRecord } from './registry'
-import { jobsOfSession, worktreeOfRecord, type JobRecord, type Runner, type WorktreeState } from './runner'
+import { jobsOfSession, savedOptionsFit, worktreeOfRecord, type JobRecord, type Runner, type WakeResult, type WorktreeState } from './runner'
 import { tidyThreadName, type RenameResult } from './discord-api'
 import {
   classify,
@@ -90,6 +90,11 @@ export type BridgeDeps = {
   deliveryTimeoutMs?: number
   /** Poll interval while waiting for a session to leave the "waiting" state, or for delivery. */
   pollMs?: number
+  /**
+   * How long to look for signs that a failed `claude --bg` start of a stopped session started it
+   * anyway, before the message goes as a headless turn instead.
+   */
+  wakeGraceMs?: number
   /** Whether a record belongs to a task from #ideas or #feedback. */
   isTask?: (name: string) => boolean
   /** A task thread is closing: settle the task's state and return lines for the closing note. */
@@ -104,6 +109,8 @@ export type BridgeDeps = {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+export const NOT_PICKED_UP = 'Claude did not pick up that message. It may be stuck; the owner can check on their computer.'
 
 export const WAITING_NOTICE = "Claude is waiting for the owner's approval in the Claude app. It carries on once that is answered."
 
@@ -202,11 +209,15 @@ export function createBridge(deps: BridgeDeps) {
   const inject = deps.inject ?? injectSocket
   const pollMs = deps.pollMs ?? 200
   const deliveryTimeoutMs = deps.deliveryTimeoutMs ?? 20_000
+  const wakeGraceMs = deps.wakeGraceMs ?? 10_000
 
   const now = deps.now ?? Date.now
   const idleEndMs = deps.idleEndMs ?? 5000
   const activity = createActivity({ chat, registry, log, now, onTurnEnd: (s) => deps.onTurnEnd?.(s) })
-  /** Sessions with a headless `claude -p` turn running right now. */
+  /**
+   * Sessions running a turn the bridge started without the inbox right now: a headless `claude -p`
+   * turn, or a stopped background session started again with the message as its prompt.
+   */
   const headlessRunning = new Set<string>()
   /** Records whose in-flight reactions from an earlier bridge process have been settled. */
   const settled = new Set<string>()
@@ -371,6 +382,8 @@ export function createBridge(deps: BridgeDeps) {
       if (dropIfDeleted(name, ref)) return
       replyChat.set(name, chatId)
 
+      const job = proc ? null : wakeableJob(rec)
+      if (job && (await wakeTurn(rec, job, body, ref))) return
       if (!proc) {
         log(`${name}: no live process, running one headless turn`)
         if (ref) activity.mark(name, ref, SQUARE.working, { stage: 'working', text: body })
@@ -418,8 +431,136 @@ export function createBridge(deps: BridgeDeps) {
       }
       log(`${name}: message ${msgId} ${outcome === 'folded' ? 'kept being folded into running turns' : 'not seen in the transcript'}`)
       if (ref) activity.mark(name, ref, SQUARE.failed)
-      await chat.send(chatId, 'Claude did not pick up that message. It may be stuck; the owner can check on their computer.')
+      await chat.send(chatId, NOT_PICKED_UP)
       return
+    }
+  }
+
+  /**
+   * The background job record of a session with no process, when starting the job again with its
+   * saved options gives the record's settings. Null otherwise, and the message goes as a headless turn.
+   */
+  function wakeableJob(rec: SessionRecord): JobRecord | null {
+    const job = jobsOfSession(claudeHome, [rec.claudeSessionId]).find((j) => j.sessionId === rec.claudeSessionId)
+    if (!job) return null
+    if (savedOptionsFit(job.respawnFlags, { model: rec.model, effort: rec.effort, mode: rec.permissionMode })) return job
+    log(`${rec.name}: job ${job.id} was saved with other options than the record's; running a headless turn so the record's apply`)
+    return null
+  }
+
+  /** The user entry a turn for this prompt starts with, and whether that turn has ended. */
+  function promptTurn(entries: Entry[], text: string): { started: boolean; ended: boolean } {
+    const at = entries.findIndex((e) => {
+      const sig = turnSignal(e)
+      return !!sig && 'start' in sig && sig.start === 'headless' && typeof e.message?.content === 'string' && e.message.content === text
+    })
+    if (at < 0) return { started: false, ended: false }
+    for (let k = at + 1; k < entries.length; k++) if (turnSignal(entries[k])) return { started: true, ended: true }
+    return { started: true, ended: false }
+  }
+
+  /**
+   * Give a message to a background session that has a job record and no process by starting the job
+   * again with the message as its prompt (`claude --bg --resume <id> -- <message>`). The turn runs in
+   * the job's own process, so Claude Code updates the job's state when it ends and the Claude app stops
+   * showing an old question as waiting for input. Later messages reach that process through its inbox.
+   *
+   * The message is given at most once. Returns false only when nothing started: `claude` could not be
+   * run, or it failed and no process or transcript entry for the message showed up within
+   * `wakeGraceMs`; the caller then runs a headless turn. Once anything may have started, this returns
+   * true and never hands the message over a second time; a message that never shows up is marked failed.
+   * The delivery waits until the turn ends, the process exits or the record is closed.
+   */
+  async function wakeTurn(rec: SessionRecord, job: JobRecord, body: string, ref?: MessageRef): Promise<boolean> {
+    const name = rec.name
+    const before = rec.claudeSessionId
+    let path = findTranscript(claudeHome, before)
+    let from = 0
+    try {
+      if (path) from = statSync(path).size
+    } catch {}
+    log(`${name}: no live process; starting background job ${job.id} again with the message as its prompt`)
+    if (ref) activity.mark(name, ref, SQUARE.working, { stage: 'working', text: body })
+    headlessRunning.add(name)
+    try {
+      let r: WakeResult
+      try {
+        r = await runner.wake({ sessionId: before, cwd: job.cwd ?? rec.cwd, prompt: body })
+      } catch (err) {
+        log(`${name}: could not run claude to start job ${job.id}: ${err instanceof Error ? err.message : err}`)
+        if (ref) activity.mark(name, ref, SQUARE.waiting, { stage: 'held', text: body })
+        return false
+      }
+      // Exit 0 or a timeout: the job may be running, so the message is never handed over again.
+      const mayHaveStarted = r.timedOut || r.code === 0
+      let sessionId = before
+      if (r.code === 0 && r.jobId && r.jobId !== job.id) {
+        // Claude Code started a copy: it runs under another session id with its own job record.
+        log(`${name}: claude started job ${r.jobId}${r.copy ? ' as a copy' : ''} instead of continuing job ${job.id}`)
+        if (r.sessionId) {
+          noteSessionId(registry, name, before, r.sessionId, log)
+          if (registry.get(name)?.claudeSessionId === r.sessionId) {
+            sessionId = r.sessionId
+            path = findTranscript(claudeHome, sessionId)
+            from = 0
+          }
+        }
+        // One sidebar row per thread: the old job's record goes once nothing runs it.
+        if (sessionId !== before && !findLive(claudeHome, before, deps.isAlive)) {
+          const cleared = await runner.clearJob(job.id, { worktreeGone: false }).catch((err) => (log(`${name}: job ${job.id}: ${err instanceof Error ? err.message : err}`), 'none' as const))
+          if (cleared !== 'none') log(`${name}: job ${job.id} record deleted; the session goes on as job ${r.jobId}`)
+        }
+      } else if (r.code !== 0 || r.timedOut) {
+        log(`${name}: claude --bg ${r.timedOut ? 'timed out' : `exited ${r.code}`} starting job ${job.id}: ${r.detail}`)
+      }
+
+      // Watch the transcript for the message's own turn and its end.
+      let t: Tailer | null = path ? new Tailer(path, { startOffset: from }) : null
+      const seen: Entry[] = []
+      const read = () => {
+        if (!t || !existsSync(t.path)) {
+          // Not written yet, or moved: read the file the session id names now, from its start.
+          const found = findTranscript(claudeHome, sessionId)
+          if (found && found !== t?.path) t = new Tailer(found, { startOffset: found === path ? from : 0 })
+        }
+        if (t) seen.push(...t.poll())
+        return promptTurn(seen, body)
+      }
+      const watchStart = Date.now()
+      let gotLive = false
+      for (;;) {
+        let turn = read()
+        const cur = registry.get(name)
+        if (turn.ended || !cur || cur.closedAt) {
+          if (ref) activity.mark(name, ref, turn.ended ? SQUARE.done : null)
+          return true
+        }
+        const proc = findLive(claudeHome, sessionId, deps.isAlive)
+        if (proc) gotLive = true
+        const waited = Date.now() - watchStart
+        if (turn.started && !proc && (gotLive || waited > deliveryTimeoutMs)) {
+          // The process is gone. Read once more in case the turn's end was written as it exited.
+          turn = read()
+          if (!turn.ended) log(`${name}: the session's process exited before the turn for the message ended`)
+          if (ref) activity.mark(name, ref, turn.ended ? SQUARE.done : SQUARE.failed)
+          return true
+        }
+        if (!turn.started && !mayHaveStarted && !gotLive && waited > wakeGraceMs) {
+          // claude failed and nothing showed up: the caller runs a headless turn.
+          log(`${name}: nothing started for job ${job.id}; running a headless turn instead`)
+          if (ref) activity.mark(name, ref, SQUARE.waiting, { stage: 'held', text: body })
+          return false
+        }
+        if (!turn.started && (mayHaveStarted || gotLive) && waited > Math.max(deliveryTimeoutMs, wakeGraceMs)) {
+          log(`${name}: the message did not show up in the transcript of job ${r.jobId ?? job.id}`)
+          if (ref) activity.mark(name, ref, SQUARE.failed)
+          await chat.send(replyChat.get(name) ?? mainChat(rec), NOT_PICKED_UP).catch(() => {})
+          return true
+        }
+        await sleep(pollMs)
+      }
+    } finally {
+      headlessRunning.delete(name)
     }
   }
 
