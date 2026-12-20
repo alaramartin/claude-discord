@@ -142,7 +142,16 @@ The message is handed over once. If `claude --bg` fails and, within 10 seconds, 
 
 **Approvals.** A session at a permission prompt does not read Discord. The bridge posts "Claude is waiting for the owner's approval in the Claude app" once per wait.
 
-**After a bridge restart,** a message whose turn ended turns green, one whose turn is still running stays blue until it ends, and one that never got its own turn is sent again.
+**After a bridge restart,** the new bridge reads what the old one left in flight and checks each message against the transcript. A message is sent again only when the transcript shows it never reached the session:
+
+- Its own turn ended: it turns green.
+- Its own turn is still running, through the inbox, a headless turn or a background start: it stays blue until the turn ends.
+- It reached the inbox but its turn has not started (Claude Code queued it): the bridge waits for that turn and holds later messages until it starts. If the session's process goes first, it is marked 🟥 with a note.
+- It was given to a headless turn or a background start whose prompt is not in the transcript yet: the bridge waits for the prompt for 20 seconds, then marks it 🟥 with a note. It is not sent again.
+- It was shown to a running turn without its own turn: it is sent again with the line saying Claude may already have seen it.
+- It was still waiting in the bridge, or it was written to the inbox and nothing of it reached the transcript: it is sent again.
+
+A message the bridge has already taken in, or found in flight after a restart, is never delivered a second time when catch-up reads it again from Discord.
 
 **Progress messages** appear when a turn passes 30 seconds, then update every minute up to 10 minutes, every 4 minutes up to 90 minutes, and every 30 minutes after that. They show the time, the last short note Claude wrote before a tool call, and the current activity in plain words ("editing link.ts", "running a command"). Commands, tool inputs and output, file contents and full paths are never shown. The message is deleted when the reply arrives, or edited to say the turn ended without a reply. They read the saved transcript and cost no Claude usage. A restart mid-turn leaves that turn's progress message behind.
 
@@ -162,7 +171,7 @@ One message takes at most 10 files, 20 MiB per file and 25 MiB in all. Nothing i
 
 ## Catch-up after time away
 
-The bridge remembers, for every linked channel and thread, the last message it handled, and reads what came after when it connects (start, wake, reconnect, and every 5 minutes).
+The bridge remembers, for every linked channel and thread, the last message it handled, and reads what came after when it connects (start, wake, reconnect, and every 5 minutes). A message that arrives while a sweep is running counts as handled too, so the next bridge process does not read it again.
 
 - Messages younger than `catchUpAskAfterMinutes` are handled as if they had just arrived.
 - Older ones get ⏸️, and the bot asks once per chat, as a reply to the oldest, mentioning their authors and you. Only you answer: `yes`, `no`, or by number (`yes 2`, `no 1,3`), as a reply or a plain message in that chat. `yes` delivers them in order with a note of when they were sent; `no` marks them ⏭️. Nothing expires. A held message that is deleted is left out of what `yes` delivers. The numbers stay as the question showed them, so `yes 2` for a deleted message 2 delivers nothing. Once every message a question asked about is deleted, the question is closed.

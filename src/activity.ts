@@ -5,7 +5,7 @@
  */
 import type { ChatPort } from './bridge'
 import type { Inflight, Registry } from './registry'
-import type { Entry } from './transcript'
+import { sawFold, type Entry } from './transcript'
 import { activityOf, interimText, nextProgressAt, noReplyText, PROGRESS_FIRST_MS, progressText, turnSignal } from './turns'
 
 export const SQUARE = {
@@ -30,6 +30,8 @@ type Turn = {
   ref?: MessageRef
   /** The inbox msg_id that started it. */
   msgId?: string
+  /** Uuid of the entry that started it. */
+  startUuid?: string
   /** Chat the turn answers in, where the progress message goes. */
   chatId: string
   replied: boolean
@@ -53,6 +55,23 @@ export type ActivityDeps = {
 
 const FINAL = new Set<Square | null>([SQUARE.done, SQUARE.failed, null])
 
+/**
+ * A message left by a previous bridge process, and what the new one does with it:
+ * - 'again': it never reached the session, so it is delivered again.
+ * - 'resend': it was shown to a running turn without its own turn; it goes again with a note.
+ * - 'follow': it was handed over but its turn has not started yet (waiting in the inbox queue, or a
+ *   process that has not written its prompt). The bridge waits for it and never hands it over again.
+ */
+export type Leftover = {
+  ref: MessageRef
+  text: string
+  how: 'again' | 'resend' | 'follow'
+  /** For 'follow': the inbox msg_id it went under, when it went through the inbox. */
+  msgId?: string
+  /** For 'follow': transcript entries after its hand-over, as read by the settle. */
+  after?: Entry[]
+}
+
 const timeOf = (e: Entry, fallback: number) =>
   typeof e.timestamp === 'string' && !Number.isNaN(Date.parse(e.timestamp)) ? Date.parse(e.timestamp) : fallback
 
@@ -60,6 +79,8 @@ export function createActivity(deps: ActivityDeps) {
   const { chat, registry, log, now } = deps
   const marks = new Map<string, Mark>()
   const peers = new Map<string, { session: string; ref: MessageRef }>()
+  /** Prompts handed to a process by a previous bridge whose turn has not started yet, by message id. */
+  const prompts = new Map<string, { session: string; ref: MessageRef; text: string }>()
   const turns = new Map<string, Turn>()
   const ops = new Set<Promise<unknown>>()
 
@@ -134,10 +155,10 @@ export function createActivity(deps: ActivityDeps) {
     mark(session, ref, SQUARE.waiting, { stage: 'held', msgId: '' })
   }
 
-  function beginTurn(session: string, chatId: string, at: number, ref?: MessageRef, msgId?: string): void {
+  function beginTurn(session: string, chatId: string, at: number, ref?: MessageRef, msgId?: string, startUuid?: string): void {
     endTurn(session)
     const t = now()
-    turns.set(session, { start: Math.min(at, t), chatId, ref, msgId, replied: false, lastEntryAt: t, nextAt: PROGRESS_FIRST_MS })
+    turns.set(session, { start: Math.min(at, t), chatId, ref, msgId, startUuid, replied: false, lastEntryAt: t, nextAt: PROGRESS_FIRST_MS })
     if (ref) mark(session, ref, SQUARE.working, { stage: 'working' })
   }
 
@@ -183,9 +204,17 @@ export function createActivity(deps: ActivityDeps) {
       return
     }
     if (sig && 'start' in sig) {
+      // The start entry of a turn picked up from a previous bridge, read again by the poll.
+      if (turn?.startUuid && turn.startUuid === e.uuid) return
       const at = timeOf(e, now())
+      const uuid = typeof e.uuid === 'string' ? e.uuid : undefined
       if (sig.start === 'peer') peerStarted(session, sig.msgId, chatFor('discord'), at)
-      else beginTurn(session, chatFor(sig.start === 'local' ? 'local' : 'discord'), at)
+      else if (sig.start === 'headless') {
+        const content = typeof e.message?.content === 'string' ? e.message.content : ''
+        const waited = [...prompts].find(([, p]) => p.session === session && p.text === content)
+        if (waited) prompts.delete(waited[0])
+        beginTurn(session, chatFor('discord'), at, waited?.[1].ref, undefined, uuid)
+      } else beginTurn(session, chatFor(sig.start === 'local' ? 'local' : 'discord'), at, undefined, undefined, uuid)
       return
     }
     if (turn && e.type === 'assistant' && e.message?.stop_reason === 'tool_use' && Array.isArray(e.message.content)) {
@@ -232,32 +261,84 @@ export function createActivity(deps: ActivityDeps) {
   }
 
   /**
-   * Finish what a previous bridge process left: a message whose own turn ended turns green; one whose
-   * turn is still running stays blue until it ends; one that never got its own turn is returned to be
-   * delivered again (red when its text was not kept).
+   * Finish what a previous bridge process left. A message is delivered again only when the transcript
+   * shows it never got to the session (or was shown to a running turn without its own turn):
+   * - its own turn ended: green;
+   * - its own turn is still running: followed, and green when it ends;
+   * - handed over and waiting (in the inbox queue, or for a process to write its prompt): returned to
+   *   be followed, never handed over again;
+   * - folded into a running turn: returned to go again with a note;
+   * - never handed over, or written to the inbox with no trace of it arriving: returned to go again
+   *   (red when its text was not kept).
    */
-  function settle(session: string, entries: Entry[], chatId: string): { ref: MessageRef; text: string }[] {
+  function settle(session: string, entries: Entry[], chatId: string): Leftover[] {
     // Messages this process already tracks are its own, not leftovers.
     const list = registry.getInflight(session).filter((i) => !marks.has(i.messageId))
     if (list.length === 0) return []
-    const again: { ref: MessageRef; text: string }[] = []
+    const out: Leftover[] = []
     for (const i of list) {
       const ref = { chatId: i.chatId, messageId: i.messageId }
       marks.set(i.messageId, { ...ref, session, emoji: i.emoji as Square, stage: i.stage ?? 'held', text: i.text, msgId: i.msgId, chain: Promise.resolve() })
       const startAt = ownTurnStart(entries, i)
       if (startAt >= 0) {
+        const start = entries[startAt]
         if (turnEnded(entries, startAt)) mark(session, ref, SQUARE.done)
         else if (i.msgId) {
           peers.set(i.msgId, { session, ref })
-          peerStarted(session, i.msgId, chatId, timeOf(entries[startAt], now()))
-        } else mark(session, ref, SQUARE.failed)
-      } else if (i.text) {
+          peerStarted(session, i.msgId, chatId, timeOf(start, now()))
+        } else beginTurn(session, chatId, timeOf(start, now()), ref, undefined, typeof start.uuid === 'string' ? start.uuid : undefined)
+        continue
+      }
+      if (!i.text) {
+        mark(session, ref, SQUARE.failed)
+        continue
+      }
+      if (i.msgId) {
+        // Written to the inbox: Claude Code logs an "enqueue" for it as soon as it arrives.
+        let at = -1
+        for (let k = entries.length - 1; k >= 0; k--) {
+          const e = entries[k]
+          if (e.type === 'queue-operation' && e.operation === 'enqueue' && e.content === i.text) {
+            at = k
+            break
+          }
+        }
+        const after = at >= 0 ? entries.slice(at + 1) : []
+        if (at >= 0 && !sawFold(after, i.text)) {
+          peers.set(i.msgId, { session, ref })
+          out.push({ ref, text: i.text, how: 'follow', msgId: i.msgId, after })
+          continue
+        }
         mark(session, ref, SQUARE.waiting, { stage: 'held', msgId: '' })
-        again.push({ ref, text: i.text })
-      } else mark(session, ref, SQUARE.failed)
+        out.push({ ref, text: i.text, how: at >= 0 ? 'resend' : 'again' })
+        continue
+      }
+      if (i.stage === 'working') {
+        // Given to a headless or background process as its prompt: wait for the prompt to show up.
+        prompts.set(i.messageId, { session, ref, text: i.text })
+        out.push({ ref, text: i.text, how: 'follow', after: [] })
+        continue
+      }
+      mark(session, ref, SQUARE.waiting, { stage: 'held', msgId: '' })
+      out.push({ ref, text: i.text, how: 'again' })
     }
-    log(`${session}: picked up ${list.length} message(s) left by the previous bridge (${again.length} to deliver again)`)
-    return again
+    const again = out.filter((l) => l.how !== 'follow').length
+    const follow = out.length - again
+    log(`${session}: picked up ${list.length} message(s) left by the previous bridge (${again} to deliver again${follow ? `, ${follow} handed over and waited for` : ''})`)
+    return out
+  }
+
+  /** Whether a message picked up from a previous bridge is still waiting for its turn to start. */
+  function awaiting(messageId: string): boolean {
+    if (prompts.has(messageId)) return true
+    for (const p of peers.values()) if (p.ref.messageId === messageId) return true
+    return false
+  }
+
+  /** Stop waiting for a picked-up message's turn. */
+  function unawait(messageId: string): void {
+    prompts.delete(messageId)
+    for (const [msgId, p] of peers) if (p.ref.messageId === messageId) peers.delete(msgId)
   }
 
   /**
@@ -272,6 +353,7 @@ export function createActivity(deps: ActivityDeps) {
       track(p.then(async (id) => { if (id) await chat.delete(turn.chatId, id) }).catch(fail(`${session}: progress delete`)))
     }
     for (const [msgId, peer] of peers) if (peer.session === session) peers.delete(msgId)
+    for (const [id, p] of prompts) if (p.session === session) prompts.delete(id)
     for (const m of [...marks.values()]) if (m.session === session) mark(session, { chatId: m.chatId, messageId: m.messageId }, null)
     persist(session)
   }
@@ -281,7 +363,7 @@ export function createActivity(deps: ActivityDeps) {
     while (ops.size) await Promise.all([...ops])
   }
 
-  return { mark, hold, drop, expectPeer, forgetPeer, peerStarted, beginTurn, endTurn, onEntry, replied, tick, current, settle, forget, flush }
+  return { mark, hold, drop, expectPeer, forgetPeer, peerStarted, beginTurn, endTurn, onEntry, replied, tick, current, settle, awaiting, unawait, forget, flush }
 }
 
 /** Index of the entry that started this message's own turn, or -1. */

@@ -224,6 +224,39 @@ describe('catch-up', () => {
     expect(t.delivered.map((x) => x.id)).toEqual([m, missed])
   })
 
+  test('a live message that arrives during a sweep is not caught up again by the next bridge process', async () => {
+    const t = setup()
+    const c = await started(t)
+    let liveId = ''
+    const list = t.api.listMessages.bind(t.api)
+    t.api.listMessages = async (chatId, opts) => {
+      // While the sweep reads the thread, a message arrives live in the channel it already read.
+      if (chatId === 'T1' && !liveId) {
+        liveId = t.say('C1', 'ANA', 'yeah', 0)
+        expect(await c.onLive({ ...t.live('C1', 'ANA', 'yeah'), id: liveId })).toBe(false)
+      }
+      return list(chatId, opts)
+    }
+    await c.sweep()
+    expect(liveId).not.toBe('')
+    expect(t.delivered).toEqual([])
+    // The bridge restarts: the new process sweeps from the saved watermarks.
+    await t.make().sweep()
+    expect(t.delivered).toEqual([])
+  })
+
+  test('a message handled live before its chat was swept moves the watermark when the sweep reads it', async () => {
+    const t = setup()
+    const c = await started(t)
+    c.sweepSoon()
+    const id = t.say('C1', 'ANA', 'sent just after reconnecting', 0)
+    expect(await c.onLive({ ...t.live('C1', 'ANA', 'sent just after reconnecting'), id })).toBe(false)
+    await c.sweep()
+    expect(t.delivered).toEqual([])
+    await t.make().sweep()
+    expect(t.delivered).toEqual([])
+  })
+
   test('a paused project is not caught up, and starts from the present when turned back on', async () => {
     const t = setup()
     const c = await started(t)

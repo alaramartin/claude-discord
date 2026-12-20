@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { join } from 'path'
-import { createBridge, RESENT_NOTE, WAITING_NOTICE, type ChatMessage } from './bridge'
+import { createBridge, NOT_PICKED_UP, RESENT_NOTE, WAITING_NOTICE, type ChatMessage } from './bridge'
 import { SQUARE } from './activity'
 import { openRegistry, type Registry } from './registry'
 import { formatElapsed, nextProgressAt, PROGRESS_FIRST_MS, progressText, turnSignal } from './turns'
@@ -61,6 +61,7 @@ function setup(opts: { live?: boolean; status?: string; inject?: InjectMode; fai
     isAlive: () => true,
     pollMs: 2,
     deliveryTimeoutMs: 100,
+    wakeGraceMs: 50,
     now: () => clock,
     inject: async (_sock, text, id) => {
       injected.push({ id, text })
@@ -291,6 +292,107 @@ describe('status reactions and one message at a time', () => {
     await t.tick()
     expect(t.injected.map((i) => i.text)).toEqual(['[Discord #proj · Owen (owner)] c', '[Discord #proj · Owen (owner)] d'])
     expect(t.reactions.get('old3')).toEqual([G_])
+  })
+
+  for (const order of ['after', 'before'] as const) {
+    test(`a restarted bridge does not deliver a message again when catch-up hands it over ${order} the first poll`, async () => {
+      const text = '[Discord #proj · Owen (owner)] yeah'
+      home.append(SID, [entry.enqueue(text), entry.peer(text, 'id-mid-turn')])
+      reg.setInflight('proj', [{ chatId: 'C1', messageId: 'mid', emoji: B, stage: 'working', msgId: 'id-mid-turn', text }])
+      const t = setup({ live: true, status: 'busy' })
+      // The catch-up sweep reads the message again from Discord and hands it to the bridge.
+      if (order === 'before') await t.bridge.handleMessage(msg({ id: 'mid', content: 'yeah' }))
+      await t.tick()
+      if (order === 'after') await t.bridge.handleMessage(msg({ id: 'mid', content: 'yeah' }))
+      await t.tick()
+      expect(t.injected).toEqual([])
+      home.append(SID, [entry.reply('done'), entry.stopHooks()])
+      t.setStatus('idle')
+      await t.settle()
+      expect(t.injected).toEqual([])
+      expect(t.reactions.get('mid')).toEqual([G_])
+      expect(reg.getInflight('proj')).toEqual([])
+    })
+  }
+
+  test('a restarted bridge: a message waiting in the inbox queue is followed, not sent again', async () => {
+    const text = '[Discord #proj · Owen (owner)] queued'
+    home.append(SID, [entry.prompt('typed just before'), entry.enqueue(text)])
+    reg.setInflight('proj', [{ chatId: 'C1', messageId: 'q', emoji: Y, stage: 'sent', msgId: 'id-queued', text }])
+    const t = setup({ live: true, status: 'busy' })
+    await t.tick()
+    const later = msg({ content: 'later' })
+    await t.bridge.handleMessage(later)
+    await t.tick()
+    expect(t.injected).toEqual([])
+    expect(t.reactions.get('q') ?? [Y]).toEqual([Y])
+    // The typed turn ends and Claude Code starts the queued message's own turn.
+    home.append(SID, [entry.reply('typed answer'), entry.turnEnd(), entry.peer(text, 'id-queued')])
+    await t.tick()
+    expect(t.reactions.get('q')).toEqual([B])
+    expect(t.injected).toEqual([])
+    home.append(SID, [entry.reply('queued answer'), entry.turnEnd()])
+    t.setStatus('idle')
+    await t.tick()
+    expect(t.reactions.get('q')).toEqual([G_])
+    expect(t.injected.map((i) => i.text)).toEqual(['[Discord #proj · Owen (owner)] later'])
+  })
+
+  test('a restarted bridge: a message folded into a running turn goes again with the note', async () => {
+    const text = '[Discord #proj · Owen (owner)] folded'
+    home.append(SID, [entry.prompt('typed'), entry.enqueue(text), { type: 'queue-operation', operation: 'remove', reason: 'absorbed_mid_turn', content: text }, entry.reply('typed answer'), entry.turnEnd()])
+    reg.setInflight('proj', [{ chatId: 'C1', messageId: 'f', emoji: Y, stage: 'sent', msgId: 'id-folded', text }])
+    const t = setup({ live: true })
+    await t.tick()
+    expect(t.injected.map((i) => i.text)).toEqual([text + RESENT_NOTE])
+  })
+
+  test('a restarted bridge: a headless or background turn still running is followed to its end', async () => {
+    const text = '[Discord #proj · Owen (owner)] run it'
+    home.append(SID, [entry.headless(text)])
+    reg.setInflight('proj', [{ chatId: 'C1', messageId: 'h', emoji: B, stage: 'working', text }])
+    const t = setup({ live: true, status: 'busy' })
+    await t.tick()
+    await t.bridge.handleMessage(msg({ id: 'h', content: 'run it' }))
+    await t.tick()
+    expect(t.reactions.get('h') ?? [B]).toEqual([B])
+    expect(t.bridge.turnOpen('proj')).toBe(true)
+    home.append(SID, [entry.reply('ran it'), entry.stopHooks()])
+    t.setStatus('idle')
+    await t.settle()
+    expect(t.reactions.get('h')).toEqual([G_])
+    expect(t.injected).toEqual([])
+    expect(t.calls).toEqual([])
+    expect(t.posted.map((p) => p.text)).toEqual(['ran it'])
+  })
+
+  test('a restarted bridge: a background start whose prompt is not written yet is waited for, never sent again', async () => {
+    const text = '[Discord #proj · Owen (owner)] wake'
+    reg.setInflight('proj', [{ chatId: 'C1', messageId: 'w', emoji: B, stage: 'working', text }])
+    const t = setup({ live: true, status: 'busy' })
+    await t.tick()
+    // The background process writes the prompt after the new bridge started.
+    home.append(SID, [{ ...entry.headless(text), origin: { kind: 'human' } }])
+    await t.tick()
+    expect(t.bridge.turnOpen('proj')).toBe(true)
+    home.append(SID, [entry.reply('woke'), entry.stopHooks()])
+    t.setStatus('idle')
+    await t.settle()
+    expect(t.reactions.get('w')).toEqual([G_])
+    expect(t.injected).toEqual([])
+    expect(t.calls).toEqual([])
+  })
+
+  test('a restarted bridge: a handed-over message that never shows up is marked failed, never sent again', async () => {
+    reg.setInflight('proj', [{ chatId: 'C1', messageId: 'gone', emoji: B, stage: 'working', text: '[Discord #proj · Owen (owner)] lost' }])
+    const t = setup({ live: true })
+    await t.tick()
+    await new Promise((r) => setTimeout(r, 150))
+    await t.settle()
+    expect(t.reactions.get('gone')).toEqual([R])
+    expect(t.posted.map((p) => p.text)).toEqual([NOT_PICKED_UP])
+    expect(t.injected).toEqual([])
+    expect(t.calls).toEqual([])
   })
 })
 

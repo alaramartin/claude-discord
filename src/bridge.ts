@@ -1,6 +1,6 @@
 import { existsSync, realpathSync, statSync } from 'fs'
 import { randomUUID } from 'crypto'
-import { createActivity, SQUARE, type MessageRef } from './activity'
+import { createActivity, SQUARE, type Leftover, type MessageRef } from './activity'
 import { turnSignal } from './turns'
 import { findLive, hostOf, inject as injectSocket, liveSessions, type LiveSession } from './inbox'
 import { NOT_OWNER, planControl, type ControlCommand } from './control'
@@ -245,6 +245,19 @@ export function createBridge(deps: BridgeDeps) {
     return next
   }
 
+  /**
+   * Discord messages this process has taken in for delivery, or picked up from the in-flight record of
+   * a previous one, by message id. The same message read again from Discord (the catch-up sweep after
+   * a restart) is not delivered a second time.
+   */
+  const taken = new Set<string>()
+  const TAKEN_MAX = 5000
+  function take(messageId: string): void {
+    taken.delete(messageId)
+    taken.add(messageId)
+    if (taken.size > TAKEN_MAX) taken.delete(taken.values().next().value!)
+  }
+
   /** Discord messages with a delivery in a queue, by message id, with how many deliveries each has. */
   const queued = new Map<string, number>()
   /** Queued messages that were deleted in Discord. Each id goes when its delivery finishes. */
@@ -256,6 +269,7 @@ export function createBridge(deps: BridgeDeps) {
 
   /** Queue a Discord message for its session. A deletion before it is handed to Claude cancels it. */
   function queueMessage(name: string, chatId: string, text: string, ref: MessageRef): void {
+    take(ref.messageId)
     queued.set(ref.messageId, (queued.get(ref.messageId) ?? 0) + 1)
     void enqueue(name, async () => {
       try {
@@ -564,6 +578,43 @@ export function createBridge(deps: BridgeDeps) {
     }
   }
 
+  /**
+   * A message a previous bridge process handed over whose turn had not started when this one began.
+   * Held in the session's queue, so nothing else is delivered meanwhile, until its turn starts (the
+   * poll follows it from there). It is never handed over again, except when the transcript shows it
+   * was shown to a running turn without its own turn. One that went through the inbox fails when the
+   * session's process goes; one given to a process as its prompt fails when the prompt does not show
+   * up in time.
+   */
+  async function followLeftover(name: string, item: Leftover, path: string, from: number): Promise<void> {
+    const t = new Tailer(path, { startOffset: from })
+    const seen: Entry[] = [...(item.after ?? [])]
+    const began = Date.now()
+    for (;;) {
+      const rec = registry.get(name)
+      if (!rec || rec.closedAt) return
+      if (!activity.awaiting(item.ref.messageId)) return
+      if (existsSync(t.path)) seen.push(...t.poll())
+      if (item.msgId && sawFold(seen, item.text)) {
+        activity.unawait(item.ref.messageId)
+        log(`${name}: message ${item.msgId} was shown to a running turn; sending it again once the session is free`)
+        const body = item.text.endsWith(RESENT_NOTE) ? item.text : item.text + RESENT_NOTE
+        activity.hold(name, item.ref, body)
+        await deliver(name, item.ref.chatId, body, item.ref)
+        return
+      }
+      const lost = item.msgId ? !live(rec) : Date.now() - began > Math.max(deliveryTimeoutMs, wakeGraceMs)
+      if (lost) {
+        activity.unawait(item.ref.messageId)
+        log(`${name}: message ${item.ref.messageId}, handed over by the previous bridge, ${item.msgId ? 'was still in the inbox when the session stopped' : 'never showed up in the transcript'}`)
+        activity.mark(name, item.ref, SQUARE.failed)
+        await chat.send(item.ref.chatId, NOT_PICKED_UP).catch(() => {})
+        return
+      }
+      await sleep(pollMs)
+    }
+  }
+
   async function control(msg: ChatMessage, cmd: ControlCommand, name: string, ownerId: string): Promise<void> {
     const session = registry.get(name)
     if (!session) return
@@ -857,6 +908,12 @@ export function createBridge(deps: BridgeDeps) {
       log(`${r.deliverTo}: message ${msg.id} was deleted in Discord before its turn; dropped`)
       return
     }
+    // Read again from Discord: already taken in here, or left in flight by the previous bridge, whose
+    // record the first poll settles.
+    if (taken.has(msg.id) || registry.getInflight(r.deliverTo).some((i) => i.messageId === msg.id)) {
+      log(`${r.deliverTo}: message ${msg.id} was already taken in; not delivered again`)
+      return
+    }
     const ref = { chatId: msg.chatId, messageId: msg.id }
     activity.hold(r.deliverTo, ref, text)
     queueMessage(r.deliverTo, msg.chatId, text, ref)
@@ -993,8 +1050,16 @@ export function createBridge(deps: BridgeDeps) {
         }
         if (!settled.has(rec.name)) {
           settled.add(rec.name)
+          let from = 0
+          try {
+            from = statSync(cur.tailer.path).size
+          } catch {}
+          for (const i of registry.getInflight(rec.name)) take(i.messageId)
           for (const m of activity.settle(rec.name, readEntries(cur.tailer.path), mainChat(rec))) {
-            queueMessage(rec.name, m.ref.chatId, m.text, m.ref)
+            if (m.how === 'follow') {
+              const path = cur.tailer.path
+              void enqueue(rec.name, () => followLeftover(rec.name, m, path, from))
+            } else queueMessage(rec.name, m.ref.chatId, m.how === 'resend' && !m.text.endsWith(RESENT_NOTE) ? m.text + RESENT_NOTE : m.text, m.ref)
           }
         }
         await drain(rec, cur.tailer, records)

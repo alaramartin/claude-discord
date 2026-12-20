@@ -183,6 +183,16 @@ export function createCatchUp(deps: CatchUpDeps) {
     tidy(s)
     store.save(s)
   }
+  /**
+   * Change the saved state: read it, apply the change and write it back with nothing awaited in
+   * between, so a sweep and live messages never write over each other's changes.
+   */
+  function update<T>(change: (s: State) => T): T {
+    const s = store.load()
+    const out = change(s)
+    save(s)
+    return out
+  }
 
   /** Linked chats: project channels, threads with records, and given active threads of linked channels. */
   function chats(records: SessionRecord[], active: { id: string; parentId: string }[]): Chat[] {
@@ -231,18 +241,21 @@ export function createCatchUp(deps: CatchUpDeps) {
    * The owner's yes or no to the bot's question in this chat. Returns false when the message is not
    * such an answer (anyone else's yes or no is ordinary chat).
    */
-  async function answer(m: ChatMessage, s: State, config: Config): Promise<boolean> {
+  async function answer(m: ChatMessage, config: Config): Promise<boolean> {
     if (m.authorId !== config.ownerId) return false
-    const open = s.waiting.filter((w) => w.chatId === m.chatId && w.questionId)
-    if (!open.length) return false
     const parsed = parseAnswer(m.content)
     if (!parsed) return false
-    const questionId = m.replyTo && open.some((w) => w.questionId === m.replyTo) ? m.replyTo : open.map((w) => w.questionId!).sort(compareIds).at(-1)!
-    const asked = open.filter((w) => w.questionId === questionId).sort((a, b) => (a.n ?? 0) - (b.n ?? 0))
-    const allowed = asked.filter((w) => !parsed.picks || parsed.picks.includes(w.n ?? 0))
-    if (!allowed.length) return false
-    s.waiting = s.waiting.filter((w) => !allowed.includes(w))
-    save(s)
+    const allowed = update((s) => {
+      const open = s.waiting.filter((w) => w.chatId === m.chatId && w.questionId)
+      if (!open.length) return null
+      const questionId = m.replyTo && open.some((w) => w.questionId === m.replyTo) ? m.replyTo : open.map((w) => w.questionId!).sort(compareIds).at(-1)!
+      const asked = open.filter((w) => w.questionId === questionId).sort((a, b) => (a.n ?? 0) - (b.n ?? 0))
+      const picked = asked.filter((w) => !parsed.picks || parsed.picks.includes(w.n ?? 0))
+      if (!picked.length) return null
+      s.waiting = s.waiting.filter((w) => !picked.includes(w))
+      return picked
+    })
+    if (!allowed) return false
     for (const w of allowed) {
       if (w.deleted || gone.has(w.id)) continue
       await chat.unreact(w.chatId, w.id, PAUSED_MARK).catch(fail(`removing ${PAUSED_MARK} from ${w.id}`))
@@ -269,13 +282,9 @@ export function createCatchUp(deps: CatchUpDeps) {
     if (!chatOf(m, records)) return false
     if (handled.has(m.id)) return true
     handled.add(m.id)
-    const s = store.load()
-    if (swept.has(m.chatId)) {
-      advance(s, m.chatId, m.id)
-      save(s)
-    }
+    if (swept.has(m.chatId)) update((s) => advance(s, m.chatId, m.id))
     if (m.authorIsBot || m.isSystem) return false
-    return answer(m, s, config)
+    return answer(m, config)
   }
 
   async function listAfter(chatId: string, after: string): Promise<ListedMessage[]> {
@@ -304,16 +313,16 @@ export function createCatchUp(deps: CatchUpDeps) {
       if (!c.record && c.parentId && deps.isCloudThread && (await deps.isCloudThread(c.chatId).catch(() => false))) continue
       all.push(c)
     }
-    const s = store.load()
     const present = snowflakeAt(now())
-    if (!s.initialized) {
+    if (!store.load().initialized) {
       // First run: everything before now was handled live already.
-      for (const c of all) {
-        s.watermarks[c.chatId] = present
-        swept.add(c.chatId)
-      }
-      s.initialized = true
-      save(s)
+      update((s) => {
+        for (const c of all) {
+          s.watermarks[c.chatId] = present
+          swept.add(c.chatId)
+        }
+        s.initialized = true
+      })
       return
     }
     const askAfterMs = (config.catchUpAskAfterMinutes ?? DEFAULT_ASK_AFTER_MINUTES) * 60_000
@@ -324,16 +333,17 @@ export function createCatchUp(deps: CatchUpDeps) {
       const project = group[0].project
       if (isPaused(project, records)) {
         // A cut-off project is not caught up; when it is turned back on, it starts from the present.
-        for (const c of group) {
-          s.watermarks[c.chatId] = present
-          swept.add(c.chatId)
-        }
+        update((s) => {
+          for (const c of group) {
+            s.watermarks[c.chatId] = present
+            swept.add(c.chatId)
+          }
+        })
         continue
       }
       const backlog: { m: ChatMessage; ts: number }[] = []
       for (const c of group) {
-        const start = s.watermarks[c.chatId] ?? (c.record ? snowflakeAt(Date.parse(c.record.createdAt) || now()) : present)
-        if (!s.watermarks[c.chatId]) s.watermarks[c.chatId] = start
+        const start = update((s) => (s.watermarks[c.chatId] ??= c.record ? snowflakeAt(Date.parse(c.record.createdAt) || now()) : present))
         let listed: ListedMessage[]
         try {
           listed = await listAfter(c.chatId, start)
@@ -360,7 +370,7 @@ export function createCatchUp(deps: CatchUpDeps) {
         const isLocal = m.authorId === config.ownerId && /^[/!]local\s*$/i.test(m.content.trim())
         if (!isLocal) {
           handled.add(m.id)
-          advance(s, m.chatId, m.id)
+          update((s) => advance(s, m.chatId, m.id))
           backlog.splice(k, 1)
         }
       }
@@ -368,10 +378,11 @@ export function createCatchUp(deps: CatchUpDeps) {
       // Answers to questions asked before are answers, not new work.
       const fresh: typeof backlog = []
       for (const b of backlog) {
+        // Handled live already, maybe while this chat waited for its sweep: the watermark moves past it too.
+        update((s) => advance(s, b.m.chatId, b.m.id))
         if (handled.has(b.m.id)) continue
         handled.add(b.m.id)
-        advance(s, b.m.chatId, b.m.id)
-        if (!b.m.authorIsBot && !b.m.isSystem && (await answer(b.m, s, config))) continue
+        if (!b.m.authorIsBot && !b.m.isSystem && (await answer(b.m, config))) continue
         fresh.push(b)
       }
       const actions = classifyBacklog(
@@ -406,12 +417,10 @@ export function createCatchUp(deps: CatchUpDeps) {
         } catch (err) {
           fail(`asking in ${chatId}`)(err)
         }
-        s.waiting.push(...items)
+        update((s) => s.waiting.push(...items))
       }
       for (const c of group) swept.add(c.chatId)
-      save(s)
     }
-    save(s)
   }
 
   /** Called often by the bridge loop; sweeps when asked to and every few minutes. */

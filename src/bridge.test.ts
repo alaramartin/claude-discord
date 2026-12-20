@@ -24,8 +24,13 @@ beforeEach(() => {
   home.write(TSID, [])
 })
 
+/** Each message gets its own id, as in Discord: m1, m2 and so on within a test. */
+let msgN = 0
+beforeEach(() => {
+  msgN = 0
+})
 const msg = (m: Partial<ChatMessage>): ChatMessage => ({
-  id: 'm1',
+  id: `m${++msgN}`,
   chatId: 'C1',
   parentId: null,
   guildId: GUILD,
@@ -624,10 +629,11 @@ describe('a stopped background session with a job record', () => {
     for (const r of [{ code: 143, timedOut: true, jobId: null }, { code: 0 }]) {
       job(JOB, SID)
       const t = setupWake({ wake: () => r })
-      await t.bridge.handleMessage(msg({}))
+      const m = msg({})
+      await t.bridge.handleMessage(m)
       await t.bridge.idle()
       expect(fns(t.calls)).toEqual(['wake'])
-      expect(t.reactions.get('m1')).toEqual(['🟥'])
+      expect(t.reactions.get(m.id)).toEqual(['🟥'])
       expect(t.posted.map((p) => p.text)).toEqual([NOT_PICKED_UP])
     }
   })
