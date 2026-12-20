@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { join } from 'path'
-import { classifyBacklog, createCatchUp, parseAnswer, PAUSED_MARK, questionMentions, questionText, SKIPPED_MARK, snowflakeAt, type BacklogItem } from './catchup'
+import { writeFileSync } from 'fs'
+import { classifyBacklog, createCatchUp, expiredText, parseAnswer, PAUSED_MARK, questionMentions, questionText, SKIPPED_MARK, snowflakeAt, type BacklogItem } from './catchup'
 import { openRegistry, type Registry } from './registry'
 import type { ChatMessage } from './bridge'
 import { fakeApi, fakeChat, record, tempDir } from './testing'
@@ -67,6 +68,15 @@ describe('catch-up', () => {
   let seq = 0
   function setup() {
     const fake = fakeApi()
+    // Questions get ids from the clock, as Discord's do, so they sort among the other messages.
+    const send = fake.api.sendMessage.bind(fake.api)
+    fake.api.sendMessage = async (chatId, text, opts) => {
+      const id = (BigInt(snowflakeAt(clock)) + BigInt(++seq)).toString()
+      await send(chatId, text, opts)
+      const list = fake.history.get(chatId)!
+      list[list.length - 1].id = id
+      return { id }
+    }
     const { chat, reactions } = fakeChat()
     const delivered: ChatMessage[] = []
     const make = () =>
@@ -132,7 +142,8 @@ describe('catch-up', () => {
     await c.sweep()
     expect(await c.onLive(t.live('C1', 'ANA', 'yes'))).toBe(false)
     expect(t.delivered).toEqual([])
-    expect(await c.onLive(t.live('C1', OWNER, 'yes'))).toBe(true)
+    // The author's message came after the question, so the owner answers with a reply to it.
+    expect(await c.onLive(t.live('C1', OWNER, 'yes', { replyTo: c.waiting()[0].questionId }))).toBe(true)
     expect(t.delivered.map((m) => m.id)).toEqual([a, b])
     expect(t.delivered[0].content).toStartWith('(sent ')
     expect(t.delivered[0].content).toContain('while the laptop was unreachable; it may be out of date) first thing')
@@ -151,10 +162,10 @@ describe('catch-up', () => {
     expect(await c.onLive(t.live('C1', 'BEN', 'no 1'))).toBe(false)
     expect(await c.onLive(t.live('C1', 'ANA', 'yes 3'))).toBe(false)
     expect(await c.onLive(t.live('C1', 'CAT', 'yes'))).toBe(false)
-    expect(await c.onLive(t.live('C1', OWNER, 'yes 3'))).toBe(true)
+    const qid = c.waiting()[0].questionId!
+    expect(await c.onLive(t.live('C1', OWNER, 'yes 3', { replyTo: qid }))).toBe(true)
     expect(t.delivered.map((m) => m.id)).toEqual([d])
     // The owner says no to the rest, as a reply to the question.
-    const qid = t.questions()[0].args && (await c.waiting())[0].questionId!
     expect(await c.onLive(t.live('C1', OWNER, 'no', { replyTo: qid }))).toBe(true)
     expect(t.reactions.get(a)).toEqual([SKIPPED_MARK])
     expect(t.reactions.get(b)).toEqual([SKIPPED_MARK])
@@ -170,6 +181,7 @@ describe('catch-up', () => {
     await c.sweep()
     const again = t.make()
     again.sweepSoon()
+    clock += 20 * MIN
     t.say('C1', OWNER, 'yes', 10)
     await again.sweep()
     expect(t.delivered.map((m) => m.id)).toEqual([a])
@@ -321,5 +333,146 @@ describe('catch-up', () => {
     const after = t.say('C2', OWNER, 'right after linking', 3)
     await c.sweep()
     expect(t.delivered.map((x) => x.id)).toEqual([after])
+  })
+
+  describe('which yes or no answers a question', () => {
+    const edits = (t: ReturnType<typeof setup>) => t.calls.filter((c) => c.fn === 'editMessage').map((c) => c.args)
+
+    test('a plain yes after the session posted something goes to the session; the question stays open', async () => {
+      const t = setup()
+      const c = await started(t)
+      const old = t.say('C1', 'ANA', 'a test message from long ago', 50)
+      await c.sweep()
+      expect(c.waiting().length).toBe(1)
+      // The session asks the owner something of its own, and the owner says yes to that.
+      expect(await c.onLive(t.live('C1', 'BOT', 'Should I restart the bridge now, or not yet?', { authorIsBot: true }))).toBe(false)
+      expect(await c.onLive(t.live('C1', OWNER, 'yes'))).toBe(false)
+      expect(t.delivered).toEqual([])
+      expect(c.waiting().map((w) => w.id)).toEqual([old])
+      expect(t.reactions.get(old)).toEqual([PAUSED_MARK])
+      // A bridge restarted later still knows something came after the question.
+      expect(await t.make().onLive(t.live('C1', OWNER, 'no'))).toBe(false)
+      expect(c.waiting().length).toBe(1)
+    })
+
+    test('a message posted while the bridge was away also means a plain yes is ordinary chat', async () => {
+      const t = setup()
+      const c = await started(t)
+      t.say('C1', 'ANA', 'old', 50)
+      await c.sweep()
+      clock += 10 * MIN
+      const chatter = t.say('C1', 'BEN', 'unrelated chatter', 2)
+      const again = t.make()
+      await again.sweep()
+      expect(t.delivered.map((m) => m.id)).toEqual([chatter])
+      expect(await again.onLive(t.live('C1', OWNER, 'yes'))).toBe(false)
+      expect(t.delivered.map((m) => m.id)).toEqual([chatter])
+      expect(again.waiting().length).toBe(1)
+    })
+
+    test('a plain yes straight after the question answers it, in a restarted bridge too', async () => {
+      const t = setup()
+      const c = await started(t)
+      const a = t.say('C1', 'ANA', 'do this', 50)
+      await c.sweep()
+      // The question's own echo from the gateway does not count as something after it.
+      const qid = c.waiting()[0].questionId!
+      expect(await c.onLive({ ...t.live('C1', 'BOT', 'question', { authorIsBot: true }), id: qid })).toBe(false)
+      expect(await t.make().onLive(t.live('C1', OWNER, 'yes'))).toBe(true)
+      expect(t.delivered.map((m) => m.id)).toEqual([a])
+      expect(c.waiting()).toEqual([])
+    })
+
+    test('a Discord reply to the question answers it whatever came after it', async () => {
+      const t = setup()
+      const c = await started(t)
+      const a = t.say('C1', 'ANA', 'one', 50)
+      const b = t.say('C1', 'ANA', 'two', 45)
+      await c.sweep()
+      const qid = c.waiting()[0].questionId!
+      await c.onLive(t.live('C1', 'BOT', 'a reply from the session', { authorIsBot: true }))
+      await c.onLive(t.live('C1', 'BEN', 'something else'))
+      expect(await c.onLive(t.live('C1', OWNER, 'no 2', { replyTo: qid }))).toBe(true)
+      expect(t.reactions.get(b)).toEqual([SKIPPED_MARK])
+      expect(await c.onLive(t.live('C1', OWNER, 'yes', { replyTo: qid }))).toBe(true)
+      expect(t.delivered.map((m) => m.id)).toEqual([a])
+    })
+
+    test("only the owner answers, as a reply or straight after the question", async () => {
+      const t = setup()
+      const c = await started(t)
+      t.say('C1', 'ANA', 'one', 50)
+      await c.sweep()
+      const qid = c.waiting()[0].questionId!
+      expect(await c.onLive(t.live('C1', 'ANA', 'yes', { replyTo: qid }))).toBe(false)
+      expect(await c.onLive(t.live('C1', 'CAT', 'yes', { replyTo: qid }))).toBe(false)
+      expect(await c.onLive(t.live('C1', 'BOT', 'yes', { authorIsBot: true, replyTo: qid }))).toBe(false)
+      expect(t.delivered).toEqual([])
+      expect(c.waiting().length).toBe(1)
+    })
+
+    test('an expired question is edited and its messages dropped; a plain yes then goes to the session', async () => {
+      const t = setup()
+      const c = await started(t)
+      const a = t.say('C1', 'ANA', 'one', 50)
+      const b = t.say('C1', 'BEN', 'two', 45)
+      await c.sweep()
+      const qid = c.waiting()[0].questionId!
+      clock += 23 * 60 * MIN
+      await c.tick()
+      expect(edits(t)).toEqual([])
+      clock += 61 * MIN
+      await c.tick()
+      expect(c.waiting()).toEqual([])
+      expect(edits(t)).toEqual([[
+        'C1',
+        qid,
+        'This question expired: nobody answered within 24 hours, so these messages were not delivered to Claude:\n1. > one\n2. > two\nSend them again if they still matter.',
+      ]])
+      // Expiry edits the question and posts nothing.
+      expect(t.questions().length).toBe(1)
+      expect(await c.onLive(t.live('C1', OWNER, 'yes'))).toBe(false)
+      expect(t.delivered).toEqual([])
+      // A direct reply to it gets a short note, and nothing is delivered; anyone else's reply is ordinary chat.
+      expect(await c.onLive(t.live('C1', 'ANA', 'yes', { replyTo: qid }))).toBe(false)
+      const answer = t.live('C1', OWNER, 'yes', { replyTo: qid })
+      expect(await c.onLive(answer)).toBe(true)
+      expect(t.questions().at(-1)!.args).toEqual(['C1', 'That question expired, so its messages were not delivered. Send them again if they still matter.', { replyTo: answer.id }])
+      expect(t.delivered).toEqual([])
+      void a, b
+      // Edited once only.
+      clock += 10 * MIN
+      await c.tick()
+      expect(edits(t).length).toBe(1)
+    })
+
+    test('an answer that comes after the time is up is not taken, even before the question is edited', async () => {
+      const t = setup()
+      reg.writeConfig({ guildId: G, ownerId: OWNER, catchUpExpireAfterHours: 2 })
+      const c = await started(t)
+      t.say('C1', 'ANA', 'one', 50)
+      await c.sweep()
+      clock += 121 * MIN
+      expect(await c.onLive(t.live('C1', OWNER, 'yes'))).toBe(false)
+      expect(t.delivered).toEqual([])
+      await c.expire()
+      expect(String(edits(t)[0][2])).toBe('This question expired: nobody answered within 2 hours, so the message was not delivered to Claude. Send it again if it still matters.')
+    })
+
+    test('a question already open when the bridge starts expires by the time in its id, with one edit and no new message', async () => {
+      const t = setup()
+      const asked = clock - 8 * 24 * 60 * MIN
+      const qid = (BigInt(snowflakeAt(asked)) + 7n).toString()
+      const held = (BigInt(snowflakeAt(asked - 30 * MIN)) + 3n).toString()
+      const waiting = { id: held, chatId: 'T1', parentId: 'C1', authorId: OWNER, authorName: OWNER, content: 'a test from last week', attachments: [], timestamp: new Date(asked - 30 * MIN).toISOString(), questionId: qid, n: 1 }
+      writeFileSync(join(reg.home, 'catchup.json'), JSON.stringify({ initialized: true, watermarks: { C1: snowflakeAt(clock - MIN), T1: snowflakeAt(clock - MIN) }, waiting: [waiting] }))
+      const c = t.make()
+      await c.tick()
+      expect(c.waiting()).toEqual([])
+      expect(edits(t)).toEqual([['T1', qid, expiredText([waiting], 24 * 60 * MIN)]])
+      expect(t.questions()).toEqual([])
+      expect(t.delivered).toEqual([])
+      expect(await c.onLive(t.live('T1', OWNER, 'yes'))).toBe(false)
+    })
   })
 })

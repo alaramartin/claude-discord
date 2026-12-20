@@ -286,6 +286,7 @@ These are the settings that exist. The first group is in `~/.claude/channels/cla
 | --- | --- |
 | The model and effort tasks use (`taskModel`, `taskEffort`), and how many run at once (`taskConcurrency`) | `config.json`. A single idea can name its model, for example `(opus)`. |
 | How long a missed message waits before the bot asks (`catchUpAskAfterMinutes`) | `config.json` |
+| How long the bot's question about missed messages stays open (`catchUpExpireAfterHours`) | `config.json` |
 | Progress messages during long turns (`progressUpdates`) | `config.json` |
 | Folders searched for projects (`projectRoots`) and project tags | `config.json`, `claude-discord project add` |
 | Where an idea's thread goes (`ideaThreads`) | `config.json` |

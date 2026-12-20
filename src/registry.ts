@@ -87,6 +87,8 @@ export type Config = {
   sweepDays?: number
   /** Messages missed while the bridge was not connected and older than this are asked about first. Default 5. */
   catchUpAskAfterMinutes?: number
+  /** A catch-up question nobody answered expires this long after it was asked, and its messages are dropped. Default 24. */
+  catchUpExpireAfterHours?: number
   /** Cloud runs: the repositories attached to the cloud routine, owner/name. */
   cloud?: { repos: string[] }
 }

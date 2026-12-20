@@ -113,6 +113,7 @@ State lives in `~/.claude/channels/claude-discord/`, or `CLAUDE_DISCORD_HOME`: t
 | `guildId`, `ownerId` | set by `setup` | Your server and your Discord user id. |
 | `progressUpdates` | `true` | Post progress messages during long turns. |
 | `catchUpAskAfterMinutes` | `5` | Messages missed while away and older than this are asked about first. |
+| `catchUpExpireAfterHours` | `24` | A catch-up question nobody answered expires this long after it was asked; its messages are not delivered. |
 | `cloud` | from `cloud repo add` | `{ "repos": ["owner/name"] }`: repositories attached to the cloud routine. |
 | `ideas` | set by `ideas create` | The `#ideas` channel. |
 | `feedback` | set by `feedback create` | Feedback channels and their projects. |
@@ -174,7 +175,10 @@ One message takes at most 10 files, 20 MiB per file and 25 MiB in all. Nothing i
 The bridge remembers, for every linked channel and thread, the last message it handled, and reads what came after when it connects (start, wake, reconnect, and every 5 minutes). A message that arrives while a sweep is running counts as handled too, so the next bridge process does not read it again.
 
 - Messages younger than `catchUpAskAfterMinutes` are handled as if they had just arrived.
-- Older ones get ⏸️, and the bot asks once per chat, as a reply to the oldest, mentioning their authors and you. Only you answer: `yes`, `no`, or by number (`yes 2`, `no 1,3`), as a reply or a plain message in that chat. `yes` delivers them in order with a note of when they were sent; `no` marks them ⏭️. Nothing expires. A held message that is deleted is left out of what `yes` delivers. The numbers stay as the question showed them, so `yes 2` for a deleted message 2 delivers nothing. Once every message a question asked about is deleted, the question is closed.
+- Older ones get ⏸️, and the bot asks once per chat, as a reply to the oldest, mentioning their authors and you. Only you answer: `yes`, `no`, or by number (`yes 2`, `no 1,3`). `yes` delivers them in order with a note of when they were sent; `no` marks them ⏭️.
+- Your `yes` or `no` answers the question when it is a Discord reply to the question, or when the question is still the latest message in that chat. Once anything else is posted there after the question (by the session, the bot or anyone), a plain `yes` or `no` goes to the session like any other message, and only a reply answers the question. The bridge keeps track of this from the messages it receives and the ones it reads when it catches up. Your own answers to the question do not count, so after `yes 2` a plain `no` still answers the rest.
+- A question expires `catchUpExpireAfterHours` after it was asked. Its messages are then not delivered, and the bot edits the question to say that it expired and that you can send them again if they still matter. It posts nothing new. A reply to an expired question gets a short note saying so, and a plain `yes` after expiry goes to the session. An answer sent before the time ran out still counts when the bridge reads it later.
+- A held message that is deleted is left out of what `yes` delivers. The numbers stay as the question showed them, so `yes 2` for a deleted message 2 delivers nothing. Once every message a question asked about is deleted, the question is closed.
 - A `cut off from claude` in the backlog is applied first. Earlier messages get ⏭️ and later ones are ignored until a `reconnect to claude`. Old `/status`, `/mode`, `/model` and `/effort` commands get ⏭️.
 - A cut-off project is not caught up; when turned back on, it starts from that moment. A newly linked channel starts at the time it was linked.
 

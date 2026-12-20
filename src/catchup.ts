@@ -2,7 +2,7 @@
  * Messages sent to linked chats while the bridge was not connected (laptop closed, asleep, offline).
  * Discord does not replay them, so the bridge keeps, per chat, the id of the last message it handled
  * and reads what came after when it connects again. Recent ones are delivered as if they had just
- * arrived; older ones wait for their author (or the owner) to say yes or no.
+ * arrived; older ones wait for the owner to say yes or no, until the question about them expires.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { join } from 'path'
@@ -18,10 +18,23 @@ import { compareIds } from './tasks'
 export const PAUSED_MARK = '⏸️'
 export const SKIPPED_MARK = '⏭️'
 export const DEFAULT_ASK_AFTER_MINUTES = 5
+export const DEFAULT_EXPIRE_AFTER_HOURS = 24
+/** How long an expired question is remembered, so a reply to it gets a note. */
+const EXPIRED_KEEP_MS = 30 * 24 * 60 * 60_000
+const EXPIRY_CHECK_MS = 60_000
 
 /** The id Discord would give a message created at this time (ms). */
 export function snowflakeAt(ms: number): string {
   return ((BigInt(Math.max(ms, 1420070400000)) - 1420070400000n) << 22n).toString()
+}
+
+/** When Discord created the message with this id (ms), or NaN for an id that is not a snowflake. */
+export function snowflakeTime(id: string): number {
+  try {
+    return Number((BigInt(id) >> 22n) + 1420070400000n)
+  } catch {
+    return NaN
+  }
 }
 
 export type BacklogItem = { id: string; ts: number; authorId: string; route: Route }
@@ -89,6 +102,47 @@ export type Waiting = {
   n?: number
   /** Deleted in Discord: an answer covers it, but it is never delivered. Its number stays taken. */
   deleted?: boolean
+  /** When the question was asked. Without it, the time in the question's id counts. */
+  askedAt?: string
+  /**
+   * Something was posted in the chat after the question, so it is not the latest message there.
+   * Only a Discord reply to the question answers it then.
+   */
+  passed?: boolean
+}
+
+/** A question that expired: its messages were dropped, and the question is edited to say so. */
+export type Expired = { questionId: string; chatId: string; at: string; count: number; text: string; edited: boolean }
+
+/** When a waiting message's question was asked (ms). */
+function askedAt(w: Waiting): number {
+  const t = w.askedAt ? Date.parse(w.askedAt) : NaN
+  return Number.isFinite(t) ? t : snowflakeTime(w.questionId ?? '')
+}
+
+function duration(ms: number): string {
+  const hours = ms / 3_600_000
+  if (Number.isInteger(hours)) return hours === 1 ? '1 hour' : `${hours} hours`
+  const minutes = Math.max(1, Math.round(ms / 60_000))
+  return minutes === 1 ? '1 minute' : `${minutes} minutes`
+}
+
+/** What an expired question is edited to say. */
+export function expiredText(items: Waiting[], expireMs: number): string {
+  const live = items.filter((w) => !w.deleted)
+  const one = live.length <= 1
+  const head = `This question expired: nobody answered within ${duration(expireMs)}, so ${one ? 'the message was' : 'these messages were'} not delivered to Claude.`
+  const tail = one ? 'Send it again if it still matters.' : 'Send them again if they still matter.'
+  if (items.length === 1) return `${head} ${tail}`
+  const list = live.map((w) => `${w.n}. > ${(w.content.split('\n')[0] || '(attachment)').slice(0, 80)}`).join('\n')
+  return `${head.replace(/\.$/, ':')}\n${list}\n${tail}`
+}
+
+/** The bot's reply to an answer given to an expired question. */
+export function expiredNote(count: number): string {
+  return count === 1
+    ? 'That question expired, so the message was not delivered. Send it again if it still matters.'
+    : 'That question expired, so its messages were not delivered. Send them again if they still matter.'
 }
 
 /** The people a question mentions: each author once, so they know it is waiting, and the owner, who decides. */
@@ -106,7 +160,7 @@ export function questionText(items: Waiting[], ownerId: string): string {
   return `${authors}The laptop was unreachable when these messages arrived; it is reachable now. <@${ownerId}>, should Claude start on them?\n${list}\nAnswer yes or no for all of them, or pick some: yes 2, no 1,3.`
 }
 
-type State = { initialized: boolean; watermarks: Record<string, string>; waiting: Waiting[] }
+type State = { initialized: boolean; watermarks: Record<string, string>; waiting: Waiting[]; expired: Expired[] }
 
 function openState(home: string) {
   const path = join(home, 'catchup.json')
@@ -114,9 +168,9 @@ function openState(home: string) {
     load(): State {
       try {
         const s = JSON.parse(readFileSync(path, 'utf8')) as State
-        return { initialized: !!s.initialized, watermarks: s.watermarks ?? {}, waiting: s.waiting ?? [] }
+        return { initialized: !!s.initialized, watermarks: s.watermarks ?? {}, waiting: s.waiting ?? [], expired: s.expired ?? [] }
       } catch {
-        return { initialized: false, watermarks: {}, waiting: [] }
+        return { initialized: false, watermarks: {}, waiting: [], expired: [] }
       }
     },
     save(s: State): void {
@@ -160,6 +214,14 @@ export function createCatchUp(deps: CatchUpDeps) {
   let sweepWanted = true
   let lastSweep = -Infinity
   let sweeping = false
+  let lastExpiry = -Infinity
+  /** The newest message id seen per chat, live or by a sweep: a question posted before it is passed already. */
+  const latest = new Map<string, string>()
+  const seen = (chatId: string, id: string) => {
+    const cur = latest.get(chatId)
+    if (!cur || compareIds(id, cur) > 0) latest.set(chatId, id)
+  }
+  const expireAfterMs = (config: Config) => (config.catchUpExpireAfterHours ?? DEFAULT_EXPIRE_AFTER_HOURS) * 3_600_000
   const fail = (what: string) => (err: unknown) => log(`catch-up: ${what}: ${err instanceof Error ? err.message : err}`)
   /**
    * Messages deleted in Discord lately, by id, with when. A sweep that read the state before a deletion
@@ -238,28 +300,50 @@ export function createCatchUp(deps: CatchUpDeps) {
   }
 
   /**
-   * The owner's yes or no to the bot's question in this chat. Returns false when the message is not
-   * such an answer (anyone else's yes or no is ordinary chat).
+   * Any message in a linked chat, at the time it was sent. The owner's yes or no answers the bot's
+   * question in this chat when it is a Discord reply to the question, or when the question is the
+   * latest message in the chat and has not expired. Returns true when the message was such an answer
+   * (or an answer to an expired question, which gets a note); anything else is ordinary chat, and every
+   * question asked before it stops being the latest message.
    */
-  async function answer(m: ChatMessage, config: Config): Promise<boolean> {
-    if (m.authorId !== config.ownerId) return false
-    const parsed = parseAnswer(m.content)
-    if (!parsed) return false
-    const allowed = update((s) => {
-      const open = s.waiting.filter((w) => w.chatId === m.chatId && w.questionId)
-      if (!open.length) return null
-      const questionId = m.replyTo && open.some((w) => w.questionId === m.replyTo) ? m.replyTo : open.map((w) => w.questionId!).sort(compareIds).at(-1)!
-      const asked = open.filter((w) => w.questionId === questionId).sort((a, b) => (a.n ?? 0) - (b.n ?? 0))
-      const picked = asked.filter((w) => !parsed.picks || parsed.picks.includes(w.n ?? 0))
-      if (!picked.length) return null
-      s.waiting = s.waiting.filter((w) => !picked.includes(w))
-      return picked
+  async function take(m: ChatMessage, config: Config, at: number): Promise<boolean> {
+    const parsed = m.authorId === config.ownerId && !m.authorIsBot && !m.isSystem ? parseAnswer(m.content) : null
+    const expireMs = expireAfterMs(config)
+    type Outcome = { picked: Waiting[] } | { expired: number } | null
+    const outcome = update((s): Outcome => {
+      const open = s.waiting.filter((w) => w.chatId === m.chatId && w.questionId && w.questionId !== m.id)
+      const of = (q: string) => open.filter((w) => w.questionId === q)
+      const isExpired = (q: string) => at - askedAt(of(q)[0]) >= expireMs
+      if (parsed) {
+        const old = m.replyTo ? s.expired.find((e) => e.questionId === m.replyTo) : undefined
+        if (old) return { expired: old.count }
+        const replied = m.replyTo && of(m.replyTo).length ? m.replyTo : null
+        if (replied && isExpired(replied)) return { expired: of(replied).filter((w) => !w.deleted).length }
+        const newest = open.map((w) => w.questionId!).sort(compareIds).at(-1)
+        const q = replied ?? (newest && !of(newest).some((w) => w.passed) && !isExpired(newest) ? newest : null)
+        if (q) {
+          const asked = of(q).sort((a, b) => (a.n ?? 0) - (b.n ?? 0))
+          const picked = asked.filter((w) => !parsed.picks || parsed.picks.includes(w.n ?? 0))
+          if (picked.length) {
+            s.waiting = s.waiting.filter((w) => !picked.includes(w))
+            return { picked }
+          }
+        }
+      }
+      for (const w of open) if (compareIds(m.id, w.questionId!) > 0) w.passed = true
+      return null
     })
-    if (!allowed) return false
+    if (!outcome) return false
+    if ('expired' in outcome) {
+      await api.sendMessage(m.chatId, expiredNote(outcome.expired), { replyTo: m.id }).catch(fail(`noting an expired question in ${m.chatId}`))
+      log(`catch-up: the owner answered an expired question in ${m.chatId}`)
+      return true
+    }
+    const allowed = outcome.picked
     for (const w of allowed) {
       if (w.deleted || gone.has(w.id)) continue
       await chat.unreact(w.chatId, w.id, PAUSED_MARK).catch(fail(`removing ${PAUSED_MARK} from ${w.id}`))
-      if (parsed.yes) {
+      if (parsed!.yes) {
         const note = `(sent ${formatWhen(w.timestamp)}, while the laptop was unreachable; it may be out of date) `
         await deps.deliver({ id: w.id, chatId: w.chatId, parentId: w.parentId, guildId: config.guildId, authorId: w.authorId, authorIsBot: false, authorName: w.authorName, content: note + w.content, attachments: w.attachments })
       } else {
@@ -267,7 +351,7 @@ export function createCatchUp(deps: CatchUpDeps) {
       }
     }
     const deleted = allowed.filter((w) => w.deleted || gone.has(w.id)).length
-    log(`catch-up: the owner answered ${parsed.yes ? 'yes' : 'no'} for ${allowed.length} message(s) in ${m.chatId}${deleted ? ` (${deleted} deleted, skipped)` : ''}`)
+    log(`catch-up: the owner answered ${parsed!.yes ? 'yes' : 'no'} for ${allowed.length} message(s) in ${m.chatId}${deleted ? ` (${deleted} deleted, skipped)` : ''}`)
     return true
   }
 
@@ -282,9 +366,9 @@ export function createCatchUp(deps: CatchUpDeps) {
     if (!chatOf(m, records)) return false
     if (handled.has(m.id)) return true
     handled.add(m.id)
+    seen(m.chatId, m.id)
     if (swept.has(m.chatId)) update((s) => advance(s, m.chatId, m.id))
-    if (m.authorIsBot || m.isSystem) return false
-    return answer(m, config)
+    return take(m, config, now())
   }
 
   async function listAfter(chatId: string, after: string): Promise<ListedMessage[]> {
@@ -382,7 +466,8 @@ export function createCatchUp(deps: CatchUpDeps) {
         update((s) => advance(s, b.m.chatId, b.m.id))
         if (handled.has(b.m.id)) continue
         handled.add(b.m.id)
-        if (!b.m.authorIsBot && !b.m.isSystem && (await answer(b.m, config))) continue
+        seen(b.m.chatId, b.m.id)
+        if (await take(b.m, config, b.ts)) continue
         fresh.push(b)
       }
       const actions = classifyBacklog(
@@ -412,7 +497,11 @@ export function createCatchUp(deps: CatchUpDeps) {
         const items = asked.filter((w) => w.chatId === chatId)
         try {
           const sent = await api.sendMessage(chatId, questionText(items, config.ownerId), { mentionUserIds: questionMentions(items, config.ownerId), replyTo: items[0].id })
-          items.forEach((w, k) => ((w.questionId = sent.id), (w.n = k + 1)))
+          const askedAt = new Date(now()).toISOString()
+          // A message that arrived while the question was being sent may already be after it.
+          const after = latest.get(chatId)
+          const passed = !!after && compareIds(after, sent.id) > 0
+          items.forEach((w, k) => Object.assign(w, { questionId: sent.id, n: k + 1, askedAt }, passed ? { passed } : {}))
           log(`catch-up: asked about ${items.length} message(s) in ${chatId}`)
         } catch (err) {
           fail(`asking in ${chatId}`)(err)
@@ -423,17 +512,51 @@ export function createCatchUp(deps: CatchUpDeps) {
     }
   }
 
-  /** Called often by the bridge loop; sweeps when asked to and every few minutes. */
+  /**
+   * Drop the messages of questions nobody answered in time, and edit each such question to say so.
+   * Only edits: an expired question gets no new message, however many expire at once.
+   */
+  async function expire(): Promise<void> {
+    const config = registry.readConfig()
+    if (!config) return
+    const expireMs = expireAfterMs(config)
+    const t = now()
+    const due = update((s) => {
+      const questions = new Map<string, Waiting[]>()
+      for (const w of s.waiting) if (w.questionId) questions.set(w.questionId, [...(questions.get(w.questionId) ?? []), w])
+      for (const [questionId, items] of questions) {
+        if (t - askedAt(items[0]) < expireMs) continue
+        items.sort((a, b) => (a.n ?? 0) - (b.n ?? 0))
+        s.waiting = s.waiting.filter((w) => w.questionId !== questionId)
+        const count = Math.max(1, items.filter((w) => !w.deleted).length)
+        s.expired.push({ questionId, chatId: items[0].chatId, at: new Date(t).toISOString(), count, text: expiredText(items, expireMs), edited: false })
+        log(`catch-up: a question in ${items[0].chatId} expired; ${items.length} message(s) not delivered`)
+      }
+      s.expired = s.expired.filter((e) => t - Date.parse(e.at) < EXPIRED_KEEP_MS)
+      return s.expired.filter((e) => !e.edited)
+    })
+    for (const e of due) {
+      await api.editMessage(e.chatId, e.questionId, e.text).catch(fail(`editing the expired question ${e.questionId}`))
+      // Marked even when the edit failed, so a question that cannot be edited is not tried again and again.
+      update((s) => s.expired.filter((x) => x.questionId === e.questionId).forEach((x) => (x.edited = true)))
+    }
+  }
+
+  /** Called often by the bridge loop; sweeps when asked to and every few minutes, then expires old questions. */
   async function tick(): Promise<void> {
     if (sweeping) return
-    if (!sweepWanted && now() - lastSweep < (deps.sweepEveryMs ?? 5 * 60_000)) return
+    const sweepDue = sweepWanted || now() - lastSweep >= (deps.sweepEveryMs ?? 5 * 60_000)
+    if (!sweepDue && now() - lastExpiry < EXPIRY_CHECK_MS) return
     sweeping = true
-    sweepWanted = false
-    lastSweep = now()
     try {
-      await sweep()
-    } catch (err) {
-      fail('sweep')(err)
+      if (sweepDue) {
+        sweepWanted = false
+        lastSweep = now()
+        await sweep().catch(fail('sweep'))
+      }
+      // After the sweep, so an answer sent in time while the bridge was away still counts.
+      lastExpiry = now()
+      await expire().catch(fail('expiring questions'))
     } finally {
       sweeping = false
     }
@@ -459,6 +582,7 @@ export function createCatchUp(deps: CatchUpDeps) {
     messagesDeleted,
     tick,
     sweep,
+    expire,
     /** Read missed messages on the next tick (connected or reconnected). */
     sweepSoon: () => {
       sweepWanted = true
