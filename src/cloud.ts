@@ -38,6 +38,7 @@ import { basename } from 'path'
 import type { CloudMode, Config, Registry, SessionRecord } from './registry'
 import { projectOf } from './registry'
 import type { TaskStore } from './tasks'
+import { threadBranch } from './runner'
 import { TOOL_PREFIX } from './transcript'
 
 export const ROUTINE_URL_FILE = 'cloud-routine.url'
@@ -294,7 +295,7 @@ export type CloudBridge = ReturnType<typeof createCloudBridge>
  * projects with their tags, repositories, channels, members and branch threads, and the repositories
  * attached to the routine. Nothing secret.
  */
-export async function checkerConfig(o: { registry: Registry; github: GitHub; botId: string }): Promise<CheckerConfig> {
+export async function checkerConfig(o: { registry: Registry; github: GitHub; botId: string; claudeHome: string }): Promise<CheckerConfig> {
   const c = o.registry.readConfig()
   if (!c) throw new Error('not set up yet; run claude-discord setup first')
   const records = o.registry.list()
@@ -322,7 +323,7 @@ export async function checkerConfig(o: { registry: Registry; github: GitHub; bot
   for (const r of records.filter((x) => x.kind === 'thread' && x.threadId && !x.closedAt)) {
     const parent = records.find((x) => x.kind === 'project' && x.name === r.parent)
     if (!parent) continue
-    project(parent.cwd, parent.name).threads.push({ threadId: r.threadId!, branch: await o.github.currentBranch(r.cwd) })
+    project(parent.cwd, parent.name).threads.push({ threadId: r.threadId!, branch: await threadBranch(o.claudeHome, r) })
   }
   return {
     version: 1,

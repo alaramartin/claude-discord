@@ -1,14 +1,15 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
-import { join } from 'path'
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'fs'
+import { basename, dirname, join } from 'path'
 import { createBridge, type ChatMessage } from './bridge'
 import { createCatchUp, snowflakeAt } from './catchup'
 import { runCli, type CliDeps } from './cli'
 import { checkerConfig, createCloudBridge, ROUTINE_TOKEN_FILE, ROUTINE_URL_FILE } from './cloud'
 import { cloudOnText, CLOUD_OFF_TEXT, NOT_INCLUDED_NOTICE, parseMarker } from './cloud-core'
 import { parseControl } from './control'
-import type { GitHub } from './github'
-import { openRegistry, type Registry } from './registry'
+import { createGitHub, type GitHub } from './github'
+import { openRegistry, type Registry, type SessionRecord } from './registry'
+import { run } from './runner'
 import { route } from './routing'
 import { openTasks } from './tasks'
 import { entry, fakeApi, fakeChat, fakeClaudeHome, fakeRunner, record, tempDir } from './testing'
@@ -62,9 +63,6 @@ function fakeGitHub(remotes: Record<string, string | null> = {}, onRemote = true
     },
     async branchOnRemote() {
       return onRemote
-    },
-    async currentBranch(path) {
-      return path.endsWith('/fix') ? 'worktree-fix' : 'main'
     },
   }
 }
@@ -323,7 +321,8 @@ describe('CLI', () => {
     expect(await c.run('cloud', 'checker-config')).toBe(0)
     const written = JSON.parse(readFileSync(join(home, 'checker-config.json'), 'utf8'))
     expect(written).toMatchObject({ version: 1, guildId: G, ownerId: OWNER, botId: 'BOT', cloudRepos: ['me/site'] })
-    expect(written.projects[0]).toMatchObject({ name: 'site', repo: 'me/site', channelId: CH, members: [MEMBER], threads: [{ threadId: TH, branch: 'worktree-fix' }] })
+    // The records' folders do not exist here, so the thread has no branch; real git is tested below.
+    expect(written.projects[0]).toMatchObject({ name: 'site', repo: 'me/site', channelId: CH, members: [MEMBER], threads: [{ threadId: TH, branch: null }] })
     c.lines.length = 0
     await c.run('cloud', 'status')
     const out = c.lines.join('\n')
@@ -397,9 +396,93 @@ describe('CLI', () => {
 
   test('the checker configuration needs no token and holds nothing secret', async () => {
     routineFiles()
-    const cc = await checkerConfig({ registry: reg, github: fakeGitHub(), botId: 'BOT' })
+    const cc = await checkerConfig({ registry: reg, github: fakeGitHub(), botId: 'BOT', claudeHome: home })
     expect(JSON.stringify(cc)).not.toContain('SECRET')
     expect(cc.projects.map((p) => p.name)).toEqual(['site'])
+  })
+})
+
+describe("a branch thread's git branch in the checker configuration (real git)", () => {
+  const git = async (cwd: string, ...args: string[]) => {
+    const r = await run(['git', ...args], cwd)
+    if (r.code !== 0) throw new Error(r.stderr)
+    return r.stdout.trim()
+  }
+  /** A repository whose main checkout is on main, with a worktree on worktree-fix that has work main does not. */
+  async function repo() {
+    const main = join(realpathSync(tempDir('cd-cloud-wt-')), 'site')
+    mkdirSync(main)
+    await git(main, 'init', '-q', '-b', 'main')
+    await git(main, 'config', 'user.email', 't@example.com')
+    await git(main, 'config', 'user.name', 'T')
+    writeFileSync(join(main, 'a.txt'), 'a\n')
+    await git(main, 'add', '.')
+    await git(main, 'commit', '-qm', 'first')
+    await git(main, 'remote', 'add', 'origin', 'https://github.com/me/site.git')
+    const tree = join(main, '.claude', 'worktrees', 'fix')
+    await git(main, 'worktree', 'add', '-q', '-b', 'worktree-fix', tree)
+    writeFileSync(join(tree, 'b.txt'), 'b\n')
+    await git(tree, 'add', '.')
+    await git(tree, 'commit', '-qm', 'thread work')
+    return { main, tree }
+  }
+  const worktreeState = (path: string, sid: string) => ({
+    type: 'worktree-state',
+    worktreeSession: { originalCwd: dirname(dirname(dirname(path))), worktreePath: path, worktreeName: basename(path), worktreeBranch: 'worktree-fix', originalBranch: 'main', sessionId: sid },
+    sessionId: sid,
+  })
+  const FIX_SID = '0f1e2d3c-0000-4000-8000-00000000f1c5'
+  /** The project and its thread both work from the main checkout, as a `-w` fork's record does. */
+  function threadFromMain(main: string, extra: Partial<SessionRecord> = {}) {
+    reg.update('site', { cwd: main })
+    reg.update('site--fix', { cwd: main, claudeSessionId: FIX_SID, ...extra })
+  }
+  const branchOfThread = async (claudeHome: string) => {
+    const cc = await checkerConfig({ registry: reg, github: createGitHub(run), botId: 'BOT', claudeHome })
+    return cc.projects.find((p) => p.name === 'site')!.threads.find((t) => t.threadId === TH)?.branch
+  }
+
+  test("the worktree the thread's transcript names, while the main checkout is on main", async () => {
+    const { main, tree } = await repo()
+    threadFromMain(main)
+    const claude = fakeClaudeHome()
+    claude.write(FIX_SID, [worktreeState(tree, FIX_SID), entry.prompt('working')])
+    expect(await git(main, 'branch', '--show-current')).toBe('main')
+    expect(await branchOfThread(claude.root)).toBe('worktree-fix')
+  })
+
+  test('the worktree on the record, and the one a job record names', async () => {
+    const { main, tree } = await repo()
+    threadFromMain(main, { worktree: tree })
+    expect(await branchOfThread(fakeClaudeHome().root)).toBe('worktree-fix')
+
+    threadFromMain(main, { worktree: undefined })
+    const claude = fakeClaudeHome()
+    mkdirSync(join(claude.root, 'jobs', '0000cafe'), { recursive: true })
+    writeFileSync(join(claude.root, 'jobs', '0000cafe', 'state.json'), JSON.stringify({ state: 'idle', sessionId: FIX_SID, cwd: main, worktreePath: tree, worktreeBranch: 'worktree-fix' }))
+    expect(await branchOfThread(claude.root)).toBe('worktree-fix')
+  })
+
+  test('a thread record whose folder is the worktree itself', async () => {
+    const { tree, main } = await repo()
+    reg.update('site', { cwd: main })
+    reg.update('site--fix', { cwd: tree })
+    expect(await branchOfThread(fakeClaudeHome().root)).toBe('worktree-fix')
+  })
+
+  test('a named worktree that is gone gives no branch, never the main checkout\'s', async () => {
+    const { main, tree } = await repo()
+    await git(main, 'worktree', 'remove', tree)
+    // A leftover folder inside the main checkout, which git alone would read as the main checkout.
+    mkdirSync(tree, { recursive: true })
+    threadFromMain(main, { worktree: tree })
+    expect(await branchOfThread(fakeClaudeHome().root)).toBeNull()
+  })
+
+  test('a thread with no worktree anywhere shares the folder, so it has the folder\'s branch', async () => {
+    const { main } = await repo()
+    threadFromMain(main)
+    expect(await branchOfThread(fakeClaudeHome().root)).toBe('main')
   })
 })
 

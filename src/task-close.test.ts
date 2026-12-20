@@ -54,7 +54,6 @@ function setup(opts: { start?: (o: any) => any } = {}) {
     createPrivateRepo: async (_p, name) => ({ owner: 'me', name }),
     listPrs: async () => [],
     branchOnRemote: async () => true,
-    currentBranch: async () => 'main',
   }
   const errors: string[] = []
   const log = (line: string) => {

@@ -776,7 +776,7 @@ async function cloud(p: Parsed, sub: string | undefined, rest: string[], deps: C
       const path = defaultCheckerConfigPath(deps)
       try {
         const bot = await deps.makeApi(token(deps)).getBotUser()
-        const want = await checkerConfig({ registry: reg, github, botId: bot.id })
+        const want = await checkerConfig({ registry: reg, github, botId: bot.id, claudeHome: deps.claudeHome })
         deps.out(
           configInSync(path, want)
             ? `Checker configuration: ${path} is up to date. Upload it again only if you have not since writing it.`
@@ -814,7 +814,7 @@ async function cloud(p: Parsed, sub: string | undefined, rest: string[], deps: C
     case 'checker-config': {
       needConfig(reg)
       const bot = await deps.makeApi(token(deps)).getBotUser()
-      const cc = await checkerConfig({ registry: reg, github, botId: bot.id })
+      const cc = await checkerConfig({ registry: reg, github, botId: bot.id, claudeHome: deps.claudeHome })
       const path = flag(p, 'out') ?? defaultCheckerConfigPath(deps)
       writeFileSync(path, JSON.stringify(cc, null, 2) + '\n', { mode: 0o600 })
       deps.out(`Wrote ${path}: ${cc.projects.length} project(s), ${cc.cloudRepos.length} cloud repositor${cc.cloudRepos.length === 1 ? 'y' : 'ies'}. Upload it with: cd ${resolve(path, '..')} && bunx wrangler secret put CHECKER_CONFIG -c wrangler.local.toml < ${basename(path)}`)
@@ -829,7 +829,7 @@ async function cloud(p: Parsed, sub: string | undefined, rest: string[], deps: C
       if (!feed && channelId !== config.ideas?.channelId) fail(`${channelId} is neither #ideas nor a #feedback channel`)
       const api = deps.makeApi(token(deps))
       const bot = await api.getBotUser()
-      const cc = await checkerConfig({ registry: reg, github, botId: bot.id })
+      const cc = await checkerConfig({ registry: reg, github, botId: bot.id, claudeHome: deps.claudeHome })
       const m = await api.getMessage(channelId!, messageId!)
       const from = feed ? 'feedback' : 'idea'
       const t = takeSource(m, { from, config: cc, feedbackProject: feed?.project })

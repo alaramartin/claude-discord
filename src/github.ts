@@ -16,8 +16,6 @@ export type GitHub = {
   listPrs(repo: string): Promise<{ url: string; state: PrState['state']; body: string }[]>
   /** Whether a branch exists on the folder's origin remote. */
   branchOnRemote(path: string, branch: string): Promise<boolean>
-  /** The folder's current git branch, or null. */
-  currentBranch(path: string): Promise<string | null>
 }
 
 /** owner/name from a GitHub remote URL (https or ssh), or null. */
@@ -60,10 +58,6 @@ export function createGitHub(exec: Exec): GitHub {
     async branchOnRemote(path, branch) {
       const r = await exec(['git', '-C', path, 'ls-remote', '--exit-code', '--heads', 'origin', branch], path, 30_000).catch(() => null)
       return !!r && r.code === 0
-    },
-    async currentBranch(path) {
-      const r = await exec(['git', '-C', path, 'branch', '--show-current'], path, 10_000).catch(() => null)
-      return r && r.code === 0 && r.stdout.trim() ? r.stdout.trim() : null
     },
     async createPrivateRepo(path, name) {
       const r = await exec(['gh', 'repo', 'create', name, '--private', '--source', path, '--remote', 'origin', '--push'], path, 120_000)

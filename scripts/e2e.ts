@@ -201,7 +201,6 @@ async function main() {
     },
     listPrs: async () => [],
     branchOnRemote: async () => false,
-    currentBranch: (p) => realGit.currentBranch(p),
   }
   const home = reg.home
   const cliPath = `CLAUDE_DISCORD_HOME=${home} ${join(import.meta.dir, '..', 'bin', 'claude-discord')}`

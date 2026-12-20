@@ -55,9 +55,6 @@ function setup(opts: { cloudPrs?: Record<string, { url: string; state: PrState['
     async branchOnRemote() {
       return true
     },
-    async currentBranch() {
-      return 'main'
-    },
   }
   let clock = 1_000_000
   /** A tick in tests also waits for sessions it started, then ticks again to show their reactions. */

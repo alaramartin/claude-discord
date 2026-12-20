@@ -9,13 +9,12 @@ import { cleanName, neutralise } from './label'
 import { chunk, MAX_CHUNK_LIMIT } from './format'
 import { route, isPaused, projectRecord } from './routing'
 import { setProjectPaused, type Registry, type SessionRecord } from './registry'
-import { jobsOfSession, type JobRecord, type Runner, type WorktreeState } from './runner'
+import { jobsOfSession, worktreeOfRecord, type JobRecord, type Runner, type WorktreeState } from './runner'
 import { tidyThreadName, type RenameResult } from './discord-api'
 import {
   classify,
   findTranscript,
   lastUuid,
-  latestWorktree,
   readEntries,
   sawDelivery,
   sawFold,
@@ -637,7 +636,7 @@ export function createBridge(deps: BridgeDeps) {
           liveSessions(claudeHome, deps.isAlive).some((s) => !!s.cwd && inside(s.cwd) && !(stopped && s.pid === proc?.pid))
         )
       }
-      const tree = await runner.closeWorktree(worktreeOfRecord(rec, jobs), stopped, inUse).catch((err) => (log(`${name}: worktree: ${err instanceof Error ? err.message : err}`), null))
+      const tree = await runner.closeWorktree(worktreeOfRecord(claudeHome, rec, jobs, log), stopped, inUse).catch((err) => (log(`${name}: worktree: ${err instanceof Error ? err.message : err}`), null))
       await clearJobs(rec, jobs, { proc, stopped, tree })
       await chat.send(rec.threadId, closingNote({ rec, tree, host, stopFailed, extra })).catch(() => {})
       await chat.closeThread(rec.threadId).catch(() => {})
@@ -646,23 +645,6 @@ export function createBridge(deps: BridgeDeps) {
     } finally {
       closing.delete(name)
     }
-  }
-
-  /**
-   * The folder to look for a thread's worktree in: the one its transcript's worktree-state entries named,
-   * read from the transcript when the record has none, else the record's own folder. Git decides later
-   * whether it is a linked worktree.
-   */
-  function worktreeOfRecord(rec: SessionRecord, jobs: JobRecord[] = []): string {
-    if (rec.worktree) return rec.worktree
-    try {
-      const path = findTranscript(claudeHome, rec.claudeSessionId)
-      const found = path ? latestWorktree(readEntries(path), rec.claudeSessionId) : undefined
-      if (found) return found
-    } catch (err) {
-      log(`${rec.name}: reading the transcript for its worktree: ${err instanceof Error ? err.message : err}`)
-    }
-    return jobs.find((j) => j.worktreePath)?.worktreePath ?? rec.cwd
   }
 
   /**

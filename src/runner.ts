@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, rmSync } from 'fs'
 import { join, resolve } from 'path'
-import type { Effort, PermissionMode } from './registry'
+import type { Effort, PermissionMode, SessionRecord } from './registry'
+import { findTranscript, latestWorktree, readEntries } from './transcript'
 
 /** Stored permission mode to the value of `claude --permission-mode`. */
 export const CLI_PERMISSION_MODE: Record<PermissionMode, string> = {
@@ -206,7 +207,7 @@ export function parseWorktreeList(text: string): ListedWorktree[] {
  * the folder's git dir must differ from the repository's common dir, and its top folder must be listed
  * by `git worktree list` as a linked worktree, not the main working tree. Works on a detached HEAD.
  */
-async function worktreeOf(cwd: string, exec: Exec = run): Promise<Worktree | null> {
+export async function worktreeOf(cwd: string, exec: Exec = run): Promise<Worktree | null> {
   try {
     if (!existsSync(cwd)) return null
     const r = await exec(['git', '-C', cwd, 'rev-parse', '--git-dir', '--git-common-dir', '--show-toplevel'], cwd, 10_000)
@@ -257,6 +258,42 @@ export function jobsOfSession(claudeHome: string, sessionIds: string[]): JobReco
     } catch {}
   }
   return out
+}
+
+/**
+ * The folder to look for a thread's worktree in: the record's worktree, else the one its transcript's
+ * worktree-state entries named, else the one a job record of its session names, else the record's own
+ * folder. Git decides with worktreeOf whether it is a linked worktree.
+ */
+export function worktreeOfRecord(
+  claudeHome: string,
+  rec: SessionRecord,
+  jobs: JobRecord[] = jobsOfSession(claudeHome, [rec.claudeSessionId]),
+  log: (line: string) => void = () => {},
+): string {
+  if (rec.worktree) return rec.worktree
+  try {
+    const path = findTranscript(claudeHome, rec.claudeSessionId)
+    const found = path ? latestWorktree(readEntries(path), rec.claudeSessionId) : undefined
+    if (found) return found
+  } catch (err) {
+    log(`${rec.name}: reading the transcript for its worktree: ${err instanceof Error ? err.message : err}`)
+  }
+  return jobs.find((j) => j.worktreePath)?.worktreePath ?? rec.cwd
+}
+
+/**
+ * The git branch a thread's session works on: its linked worktree's branch, or the folder's own branch
+ * when it has no worktree. Null on a detached HEAD, outside git, or when the worktree it names is not
+ * a linked worktree git knows, since a leftover folder inside the main checkout would read as that.
+ */
+export async function threadBranch(claudeHome: string, rec: SessionRecord, exec: Exec = run): Promise<string | null> {
+  const path = worktreeOfRecord(claudeHome, rec)
+  const tree = await worktreeOf(path, exec)
+  if (tree) return tree.branch || null
+  if (path !== rec.cwd) return null
+  const r = await exec(['git', '-C', rec.cwd, 'branch', '--show-current'], rec.cwd, 10_000).catch(() => null)
+  return r && r.code === 0 && r.stdout.trim() ? r.stdout.trim() : null
 }
 
 /** Pid of the Claude Code session that wrote this lock reason ("claude session <name> (pid <n> start …)"), else null. */

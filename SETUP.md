@@ -242,7 +242,7 @@ bunx wrangler secret put CHECKER_CONFIG -c wrangler.local.toml < config.json
 
 The secrets are piped from the files you already have, so no token is typed or shown. Until all four are set, each run of the checker logs "not configured yet" and does nothing. Each `secret put` deploys again on its own.
 
-`cloud checker-config` writes `checker/config.json`: the server, your user id, the bot's id, the `#ideas` and `#feedback` channels, each project with its tags, repository, channel, members and branch threads, and the cloud repositories. None of it is secret, and git ignores the file.
+`cloud checker-config` writes `checker/config.json`: the server, your user id, the bot's id, the `#ideas` and `#feedback` channels, each project with its tags, repository, channel, members and branch threads, and the cloud repositories. Each branch thread carries the git branch of its worktree, found the way closing a thread finds it (see [Closing a thread](docs/reference.md#closing-a-thread)), so a run the checker starts for that thread carries on from that branch. None of it is secret, and git ignores the file.
 
 ### Check that it works
 
