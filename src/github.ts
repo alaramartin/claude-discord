@@ -16,7 +16,14 @@ export type GitHub = {
   listPrs(repo: string): Promise<{ url: string; state: PrState['state']; body: string }[]>
   /** Whether a branch exists on the folder's origin remote. */
   branchOnRemote(path: string, branch: string): Promise<boolean>
+  /** Pull requests of the repository whose head is this branch of the same repository, newest first. */
+  branchPrs(repo: Repo, branch: string): Promise<BranchPr[]>
 }
+
+export type BranchPr = { number: number; url: string; state: PrState['state']; /** Full commit id of the pull request's head. */ headOid: string }
+
+/** Time limit for one `gh` call. */
+export const GH_TIMEOUT_MS = 30_000
 
 /** owner/name from a GitHub remote URL (https or ssh), or null. */
 export function parseRemote(url: string): Repo | null {
@@ -59,6 +66,12 @@ export function createGitHub(exec: Exec): GitHub {
       const r = await exec(['git', '-C', path, 'ls-remote', '--exit-code', '--heads', 'origin', branch], path, 30_000).catch(() => null)
       return !!r && r.code === 0
     },
+    async branchPrs(repo, branch) {
+      const fields = 'number,url,state,headRefName,headRefOid,isCrossRepository'
+      const r = await exec(['gh', 'pr', 'list', '--repo', `${repo.owner}/${repo.name}`, '--head', branch, '--state', 'all', '--limit', '30', '--json', fields], process.cwd(), GH_TIMEOUT_MS)
+      if (r.code !== 0) throw new Error(`gh pr list failed: ${r.timedOut ? 'timed out' : (r.stderr || r.stdout).trim().split('\n')[0]}`)
+      return parseBranchPrs(r.stdout, branch)
+    },
     async createPrivateRepo(path, name) {
       const r = await exec(['gh', 'repo', 'create', name, '--private', '--source', path, '--remote', 'origin', '--push'], path, 120_000)
       if (r.code !== 0) throw new Error(`gh repo create failed: ${(r.stderr || r.stdout).trim().split('\n')[0]}`)
@@ -67,4 +80,12 @@ export function createGitHub(exec: Exec): GitHub {
       return repo
     },
   }
+}
+
+/** `gh pr list --json` output to the pull requests whose head is `branch` in the repository itself. */
+export function parseBranchPrs(json: string, branch: string): BranchPr[] {
+  const list = JSON.parse(json) as { number: number; url: string; state: string; headRefName: string; headRefOid: string; isCrossRepository?: boolean }[]
+  return list
+    .filter((p) => p.headRefName === branch && !p.isCrossRepository && typeof p.headRefOid === 'string')
+    .map((p) => ({ number: p.number, url: p.url, state: p.state === 'MERGED' ? 'MERGED' : p.state === 'OPEN' ? 'OPEN' : 'CLOSED', headOid: p.headRefOid }))
 }

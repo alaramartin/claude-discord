@@ -2,6 +2,8 @@ import { existsSync, readdirSync, readFileSync, realpathSync, rmSync } from 'fs'
 import { join, resolve } from 'path'
 import type { Effort, PermissionMode, SessionRecord } from './registry'
 import { findTranscript, latestWorktree, readEntries } from './transcript'
+import { settleBranch, type BranchFate } from './branch-cleanup'
+import type { GitHub } from './github'
 
 /** Stored permission mode to the value of `claude --permission-mode`. */
 export const CLI_PERMISSION_MODE: Record<PermissionMode, string> = {
@@ -75,20 +77,26 @@ export type Runner = {
   stop(jobId: string): Promise<boolean>
   /**
    * Remove a job record from Claude Code's job list. With `worktreeGone`, `claude rm` does it (it also
-   * clears the job from the Claude app); the branch named in `branch` is put back at its commit if
-   * `claude rm` deleted it. Otherwise, or when `claude rm` leaves the record, the job folder is deleted.
+   * clears the job from the Claude app); the branch named in `branch`, given only for a branch that is
+   * to be kept, is put back at its commit if `claude rm` deleted it. Otherwise, or when `claude rm`
+   * leaves the record, the job folder is deleted.
    */
   clearJob(jobId: string, o: { worktreeGone: boolean; branch?: { repo: string; name: string } }): Promise<'removed' | 'dropped' | 'none'>
   /**
    * What is left in the linked git worktree containing `cwd`, and with `remove`, remove it when it has
    * nothing uncommitted (untracked files included), no commits missing from every remote, and `inUse`
    * (given the worktree's top folder) is false. A lock written by a Claude session whose process has
-   * exited is lifted first; any other lock keeps the worktree. The branch is never deleted, and the
-   * main working tree is never touched. Null when cwd is not inside a linked worktree.
+   * exited is lifted first; any other lock keeps the worktree. The branch is left for settleBranch, and
+   * the main working tree is never touched. Null when cwd is not inside a linked worktree.
    */
   closeWorktree(cwd: string, remove: boolean, inUse?: (path: string) => boolean): Promise<WorktreeState | null>
   /** Top folder of the git repository containing cwd, or null. */
   gitRoot(cwd: string): Promise<string | null>
+  /**
+   * Delete a thread's local branch when its worktree is gone and its work is shown to be merged, else
+   * keep it; see settleBranch in branch-cleanup.ts. Null when the branch does not exist.
+   */
+  settleBranch(o: { repo: string; branch: string; worktreeGone: boolean }, github?: Pick<GitHub, 'remote' | 'branchPrs'>): Promise<BranchFate | null>
 }
 
 function settingsArgs(s: Settings): string[] {
@@ -520,7 +528,7 @@ export function createRunner(claude = 'claude', opts: RunnerOpts = {}): Runner {
         const b = o.branch && existsSync(o.branch.repo) ? o.branch : undefined
         const commit = b ? await commitOf(b) : null
         const rm = await exec([claude, 'rm', jobId], here(), 30_000)
-        // `claude rm` deletes a job's branch together with a clean worktree; the branch is always kept.
+        // `claude rm` deletes a job's branch together with a clean worktree; a branch that is to be kept is put back.
         if (b && commit && !(await commitOf(b))) {
           const back = await exec(['git', '-C', b.repo, 'branch', b.name, commit], b.repo, 10_000)
           log(back.code === 0 ? `job ${jobId}: claude rm deleted the branch ${b.name}; recreated it at ${commit}` : `job ${jobId}: could not recreate the branch ${b.name} at ${commit}: ${lastLine(back)}`)
@@ -574,6 +582,9 @@ export function createRunner(claude = 'claude', opts: RunnerOpts = {}): Runner {
         if (unlocked && existsSync(path)) await exec(['git', '-C', tree.root, 'worktree', 'lock', '--reason', tree.locked!, path], tree.root, 30_000)
       }
       return state
+    },
+    async settleBranch(o, github) {
+      return settleBranch({ ...o, exec, ...(github ? { github } : {}), log })
     },
     async gitRoot(cwd) {
       try {

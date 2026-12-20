@@ -8,6 +8,8 @@ import type { GitHub, PrState } from './github'
 import type { ChatMessage } from './bridge'
 import { runCli } from './cli'
 import { fakeApi, fakeChat, fakeRunner, record, tempDir } from './testing'
+import type { WorktreeState } from './runner'
+import type { BranchFate } from './branch-cleanup'
 
 const OWNER = 'OWNER'
 const G = 'G'
@@ -28,13 +30,13 @@ beforeEach(() => {
   store = openTasks(home)
 })
 
-function setup(opts: { cloudPrs?: Record<string, { url: string; state: PrState['state']; body: string }[]>; claimWaitMs?: number; apiWrap?: (api: DiscordApi) => DiscordApi; remotes?: Record<string, boolean>; pr?: Record<string, PrState['state']>; start?: (o: any) => any; live?: boolean; config?: Partial<Config> } = {}) {
+function setup(opts: { cloudPrs?: Record<string, { url: string; state: PrState['state']; body: string }[]>; claimWaitMs?: number; apiWrap?: (api: DiscordApi) => DiscordApi; remotes?: Record<string, boolean>; pr?: Record<string, PrState['state']>; start?: (o: any) => any; live?: boolean; config?: Partial<Config>; tree?: (cwd: string, remove: boolean) => WorktreeState | null; settleBranch?: (o: { repo: string; branch: string; worktreeGone: boolean }) => BranchFate | null } = {}) {
   if (opts.config) reg.writeConfig({ ...reg.readConfig()!, ...opts.config })
   const fake = fakeApi()
   const { calls: apiCalls, post, react } = fake
   const api = opts.apiWrap ? opts.apiWrap(fake.api) : fake.api
   const { chat, posted, reactions } = fakeChat()
-  const { runner, calls: runs } = fakeRunner({ start: opts.start })
+  const { runner, calls: runs, branchCalls } = fakeRunner({ start: opts.start, ...(opts.tree ? { closeWorktree: opts.tree } : {}), ...(opts.settleBranch ? { settleBranch: opts.settleBranch } : {}) })
   const told: { name: string; text: string }[] = []
   const github: GitHub = {
     async remote(path) {
@@ -54,6 +56,9 @@ function setup(opts: { cloudPrs?: Record<string, { url: string; state: PrState['
     },
     async branchOnRemote() {
       return true
+    },
+    async branchPrs() {
+      return []
     },
   }
   let clock = 1_000_000
@@ -105,7 +110,7 @@ function setup(opts: { cloudPrs?: Record<string, { url: string; state: PrState['
     return runCli(argv, { home, claudeHome: home, env, out: (l) => lines.push(l), makeApi: () => api, runner, github }).then((code) => ({ code, lines }))
   }
   const advance = (ms: number) => (clock += ms)
-  return { engine, make, api, apiCalls, post, react, chat, posted, reactions, runs, told, idea, msg, cli, advance }
+  return { engine, make, api, apiCalls, post, react, chat, posted, reactions, runs, branchCalls, told, idea, msg, cli, advance }
 }
 
 const shown = (t: ReturnType<typeof setup>, messageId: string) => t.reactions.get(messageId) ?? []
@@ -406,6 +411,40 @@ describe('running a task', () => {
     expect(t.told).toEqual([])
   })
 
+  test('merge clean-up settles the branch by the same rule as a close: deleted, so claude rm is not asked to put it back', async () => {
+    const url = 'https://github.com/me/widgets/pull/7'
+    const prs: Record<string, PrState['state']> = { [url]: 'OPEN' }
+    const { t, a, task } = await working({
+      pr: prs,
+      tree: (cwd, remove) => ({ path: cwd, root: '/work/widgets', branch: 'worktree-x', dirty: false, unpushed: 0, removed: remove }),
+      settleBranch: (b) => ({ branch: b.branch, deleted: true, because: 'pr', pr: 7, url, forced: true }),
+    })
+    store.update(a, (x) => ((x.state = 'pr'), (x.prUrl = url)))
+    prs[url] = 'MERGED'
+    t.engine.sweepSoon()
+    await t.engine.tick()
+    expect(task().state).toBe('merged')
+    expect(t.branchCalls).toEqual([{ repo: '/work/widgets', branch: 'worktree-x', worktreeGone: true }])
+    expect(t.runs.find((r) => r.fn === 'clearJob')!.opts).toEqual({ jobId: task().jobId, worktreeGone: true })
+    const said = t.apiCalls.filter((c) => c.fn === 'sendMessage').map((c) => String(c.args[1])).concat(t.posted.map((p) => p.text)).find((x) => x.startsWith('Merged'))
+    expect(said).toBe(`Merged: ${url}. The session is stopped. Its worktree had nothing uncommitted or unpushed and was removed. The branch worktree-x was deleted because pull request #7 is merged.`)
+  })
+
+  test('merge clean-up with a kept branch: clearJob is given it to put back', async () => {
+    const url = 'https://github.com/me/widgets/pull/7'
+    const prs: Record<string, PrState['state']> = { [url]: 'OPEN' }
+    const { t, a, task } = await working({
+      pr: prs,
+      tree: (cwd, remove) => ({ path: cwd, root: '/work/widgets', branch: 'worktree-x', dirty: false, unpushed: 0, removed: remove }),
+      settleBranch: (b) => ({ branch: b.branch, deleted: false, reason: 'pr-ahead', pr: 7 }),
+    })
+    store.update(a, (x) => ((x.state = 'pr'), (x.prUrl = url)))
+    prs[url] = 'MERGED'
+    t.engine.sweepSoon()
+    await t.engine.tick()
+    expect(t.runs.find((r) => r.fn === 'clearJob')!.opts).toEqual({ jobId: task().jobId, worktreeGone: true, branch: { repo: '/work/widgets', name: 'worktree-x' } })
+  })
+
   test('merge and close detection with a fake gh', async () => {
     const url = 'https://github.com/me/widgets/pull/7'
     const prs: Record<string, PrState['state']> = { [url]: 'OPEN' }
@@ -420,7 +459,7 @@ describe('running a task', () => {
     await t.engine.tick()
     expect(task().state).toBe('merged')
     expect(shown(t, a)).toEqual(['🇵', '🇷', '✅'])
-    expect(t.runs.some((r) => r.fn === 'remove')).toBe(true)
+    expect(t.runs.map((r) => r.fn).filter((f) => ['stop', 'closeWorktree', 'clearJob'].includes(f))).toEqual(['stop', 'closeWorktree', 'clearJob'])
     expect(reg.get(rec)).toBeNull()
 
     const c = id()

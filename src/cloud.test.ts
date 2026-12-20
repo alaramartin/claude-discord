@@ -64,6 +64,9 @@ function fakeGitHub(remotes: Record<string, string | null> = {}, onRemote = true
     async branchOnRemote() {
       return onRemote
     },
+    async branchPrs() {
+      return []
+    },
   }
 }
 

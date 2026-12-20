@@ -50,6 +50,7 @@ async function runBridge(token: string): Promise<void> {
     runner,
     chat,
     log,
+    github,
     onTurnEnd: (s) => engine?.onTurnEnd(s),
     isTask: (name) => tasks.list().some((t) => t.record === name),
     taskClosing: (name) => engine?.closingTask(name) ?? [],

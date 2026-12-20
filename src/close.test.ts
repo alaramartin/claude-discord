@@ -9,6 +9,8 @@ import { NOT_OWNER, parseControl } from './control'
 import { openRegistry, type Registry } from './registry'
 import type { RenameResult } from './discord-api'
 import { createRunner, jobsOfSession, run, type Exec, type Runner, type WorktreeState } from './runner'
+import type { BranchPr, GitHub } from './github'
+import type { BranchFate } from './branch-cleanup'
 import { entry, fakeApi, fakeChat, fakeClaudeHome, fakeRunner, record, tempDir } from './testing'
 
 const GUILD = 'G'
@@ -361,6 +363,8 @@ describe('closing a thread whose session entered a worktree (real git)', () => {
     await git(main, 'push', '-q', 'origin', 'main')
     const tree = join(main, '.claude', 'worktrees', 'residence-maps')
     await git(main, 'worktree', 'add', '-q', '-b', 'unit-1-board', tree)
+    // A pushed commit that is not in main, so the branch has work of its own and is kept.
+    await git(tree, 'commit', '-q', '--allow-empty', '-m', 'board')
     await git(tree, 'push', '-q', 'origin', 'unit-1-board')
     return { main, tree }
   }
@@ -397,7 +401,7 @@ describe('closing a thread whose session entered a worktree (real git)', () => {
     expect(reg.get('proj--fix')!.worktree).toBe(tree)
     expect(reg.get('proj--fix')!.cwd).toBe(main)
     const note = await t.close()
-    expect(note).toContain('The branch unit-1-board is kept.')
+    expect(note).toContain('The branch unit-1-board is kept: ')
     expect(note).toContain('Its worktree had nothing uncommitted or unpushed and was removed.')
     expect(existsSync(tree)).toBe(false)
     expect(await branchExists(main, 'unit-1-board')).toBe(true)
@@ -674,20 +678,38 @@ describe('job records on close', () => {
     writeFileSync(join(home.root, 'jobs', id, 'state.json'), JSON.stringify({ state: 'idle', ...state }))
     return join(home.root, 'jobs', id)
   }
-  function setupJobs(o: { tree?: WorktreeState | null; live?: Parameters<typeof home.live>[0]; runner?: Runner } = {}) {
+  function setupJobs(o: { tree?: WorktreeState | null; live?: Parameters<typeof home.live>[0]; runner?: Runner; github?: Pick<GitHub, 'remote' | 'branchPrs'>; settleBranch?: (o: { repo: string; branch: string; worktreeGone: boolean }) => BranchFate | null } = {}) {
     const { chat, posted, closedThreads } = fakeChat({ C1: 'proj', T1: 'fix' })
-    const fake = fakeRunner({ closeWorktree: (_c, remove) => (o.tree === undefined ? { ...clean, removed: remove } : o.tree) })
+    const fake = fakeRunner({ closeWorktree: (_c, remove) => (o.tree === undefined ? { ...clean, removed: remove } : o.tree), ...(o.settleBranch ? { settleBranch: o.settleBranch } : {}) })
     if (o.live) home.live(o.live)
     const notes: string[] = []
-    const bridge = createBridge({ registry: reg, claudeHome: home.root, runner: o.runner ?? fake.runner, chat, isAlive: () => true, pollMs: 5, settleMs: 0, inject: async (_s, _t, id) => id, log: (l) => notes.push(l) })
+    const bridge = createBridge({ registry: reg, claudeHome: home.root, runner: o.runner ?? fake.runner, chat, isAlive: () => true, pollMs: 5, settleMs: 0, inject: async (_s, _t, id) => id, log: (l) => notes.push(l), ...(o.github ? { github: o.github } : {}) })
     const close = async () => {
       await bridge.handleMessage(msg({}))
       await bridge.idle()
       expect(closedThreads).toEqual(['T1'])
       return posted.at(-1)!.text
     }
-    return { close, calls: fake.calls, notes }
+    return { close, calls: fake.calls, branchCalls: fake.branchCalls, notes }
   }
+
+  test('a branch settled as deleted is not given to clearJob, so a branch claude rm deletes is not put back; the note and log say why', async () => {
+    job('0badf00d', { sessionId: TSID, worktreePath: TREE, worktreeBranch: 'worktree-fix', cwd: '/work/demo' })
+    const t = setupJobs({ settleBranch: (b) => ({ branch: b.branch, deleted: true, because: 'pr', pr: 8, url: 'https://github.com/me/demo/pull/8', forced: true }) })
+    const note = await t.close()
+    expect(t.branchCalls).toEqual([{ repo: '/work/demo', branch: 'worktree-fix', worktreeGone: true }])
+    expect(t.calls.find((c) => c.fn === 'clearJob')!.opts).toEqual({ jobId: '0badf00d', worktreeGone: true })
+    expect(note).toBe('Closing this thread. Its worktree had nothing uncommitted or unpushed and was removed. The branch worktree-fix was deleted because pull request #8 is merged.')
+    expect(t.notes.join('\n')).toContain('thread closed (session stopped or not running, worktree removed, branch worktree-fix deleted with git branch -D (pull request #8 https://github.com/me/demo/pull/8 is merged')
+  })
+
+  test('the worktree already gone and no worktree found: the job record names the branch to settle', async () => {
+    job('0badf00d', { sessionId: TSID, worktreePath: '/work/demo/.claude/worktrees/gone', worktreeBranch: 'worktree-gone', cwd: '/work/demo' })
+    const t = setupJobs({ tree: null })
+    const note = await t.close()
+    expect(t.branchCalls).toEqual([{ repo: '/work/demo', branch: 'worktree-gone', worktreeGone: true }])
+    expect(note).toContain('The branch worktree-gone is kept: no pull request was found for it')
+  })
 
   test('nothing running, worktree removed: the leftover job is cleared with claude rm; other sessions\' jobs are untouched', async () => {
     job('0badf00d', { sessionId: TSID, worktreePath: TREE, worktreeBranch: 'worktree-fix', cwd: '/work/demo' })
@@ -758,6 +780,7 @@ describe('job records on close', () => {
       await git(main, 'push', '-q', 'origin', 'main')
       const tree = join(main, '.claude', 'worktrees', 'fix')
       await git(main, 'worktree', 'add', '-q', '-b', 'worktree-fix', tree)
+      await git(tree, '-c', 'user.email=t@e', '-c', 'user.name=T', 'commit', '-q', '--allow-empty', '-m', 'fix')
       await git(tree, 'push', '-q', 'origin', 'worktree-fix')
       return { main, tree }
     }
@@ -775,6 +798,49 @@ describe('job records on close', () => {
       expect(existsSync(tree)).toBe(false)
       expect(await git(main, 'rev-parse', 'worktree-fix')).toBe(commit)
       expect(f.notes.join('\n')).toContain(`claude rm deleted the branch worktree-fix; recreated it at ${commit}`)
+    })
+
+    const hub = (prs: BranchPr[]): Pick<GitHub, 'remote' | 'branchPrs'> => ({ remote: async () => ({ owner: 'me', name: 'demo' }), branchPrs: async () => prs })
+
+    test('close with a merged pull request whose head is the tip: the branch is deleted and claude rm does not bring it back', async () => {
+      const { main, tree } = await repo()
+      const commit = await git(main, 'rev-parse', 'worktree-fix')
+      reg.update('proj--fix', { cwd: main, worktree: tree })
+      job('0badf00d', { sessionId: TSID, worktreePath: tree, worktreeBranch: 'worktree-fix', cwd: main })
+      const f = claudeFake({ repo: main, branch: 'worktree-fix' })
+      const note = await setupJobs({ runner: f.runner, github: hub([{ number: 8, url: 'https://github.com/me/demo/pull/8', state: 'MERGED', headOid: commit }]) }).close()
+      expect(note).toContain('The branch worktree-fix was deleted because pull request #8 is merged.')
+      expect(f.seen).toEqual(['rm 0badf00d'])
+      expect(existsSync(tree)).toBe(false)
+      expect(await git(main, 'branch', '--list', 'worktree-fix')).toBe('')
+      expect(f.notes.join('\n')).not.toContain('recreated')
+    })
+
+    test('close with an open pull request: kept, and put back after claude rm deletes it', async () => {
+      const { main, tree } = await repo()
+      const commit = await git(main, 'rev-parse', 'worktree-fix')
+      reg.update('proj--fix', { cwd: main, worktree: tree })
+      job('0badf00d', { sessionId: TSID, worktreePath: tree, worktreeBranch: 'worktree-fix', cwd: main })
+      const f = claudeFake({ repo: main, branch: 'worktree-fix' })
+      const note = await setupJobs({ runner: f.runner, github: hub([{ number: 8, url: 'https://github.com/me/demo/pull/8', state: 'OPEN', headOid: commit }]) }).close()
+      expect(note).toContain('The branch worktree-fix is kept: pull request #8 is still open.')
+      expect(await git(main, 'rev-parse', 'worktree-fix')).toBe(commit)
+      expect(f.notes.join('\n')).toContain('recreated it at')
+    })
+
+    test('close with a dirty worktree: worktree and branch kept, even with a merged pull request', async () => {
+      const { main, tree } = await repo()
+      const commit = await git(main, 'rev-parse', 'worktree-fix')
+      writeFileSync(join(tree, 'wip.txt'), 'wip\n')
+      reg.update('proj--fix', { cwd: main, worktree: tree })
+      job('0badf00d', { sessionId: TSID, worktreePath: tree, worktreeBranch: 'worktree-fix', cwd: main })
+      const f = claudeFake({ repo: main, branch: 'worktree-fix' })
+      const note = await setupJobs({ runner: f.runner, github: hub([{ number: 8, url: 'https://github.com/me/demo/pull/8', state: 'MERGED', headOid: commit }]) }).close()
+      expect(note).toContain('has uncommitted changes. It was left in place.')
+      expect(note).toContain('The branch worktree-fix is kept: its worktree was kept.')
+      expect(f.seen).toEqual([])
+      expect(existsSync(tree)).toBe(true)
+      expect(await git(main, 'rev-parse', 'worktree-fix')).toBe(commit)
     })
 
     test('claude rm failing (the background service may be restarting): the job folder is deleted', async () => {

@@ -24,7 +24,7 @@ import { findLive, hostOf, HOST_LABEL, liveSessions } from './inbox'
 import { noteSessionId } from './bridge'
 import { sendToSession } from './send'
 import { branchSession, findRecord, linkSession, primeSession, type LinkDeps } from './link'
-import { branchSlug, CLOSE_TIMEOUT_MS, matchThreads, openThreads, renameFailure } from './close'
+import { branchSlug, CLOSE_EFFECT, CLOSE_TIMEOUT_MS, matchThreads, openThreads, renameFailure } from './close'
 import { run, type Runner } from './runner'
 import { readTail, transcriptInfo } from './transcript'
 import { LABEL, logPath, plistPath, plistText } from './launchd'
@@ -70,7 +70,11 @@ const USAGE = `usage: claude-discord <command>
   link [--session <id>] [--name n] [--channel-name n] [--channel <id>] [--invite handle]... [--history n]
   unlink <name>
   branch <name> [--session s] [--from-message id] [--task text] [--model m] [--effort e] [--mode auto|edits|ask|plan] [--adopt <session id>]
-  branch close [<name>]                     close a branch or task thread (inside a thread session, its own)
+  branch close [<name>]                     close a branch or task thread (inside a thread session, its own).
+                                            The bridge removes the worktree when nothing in it is uncommitted
+                                            or unpushed, and deletes the local branch when its pull request is
+                                            merged or it is in the default branch. The closing note names
+                                            whatever is kept and why. The session does not need to do this.
   branch rename [<name>] <new name>         rename a thread on Discord (inside a branch session, its own)
   send <file>... [--text caption] [--outside-project] [--session s]
                                             post images or files to the session's channel or thread
@@ -546,11 +550,11 @@ async function branchClose(p: Parsed, name: string | undefined, deps: CliDeps, r
   if (here && here.name === rec!.name) {
     deps.out(
       task
-        ? `The thread of ${rec!.name} closes when this turn ends: the bridge then stops this session${task.mode === 'pr' ? ', keeps its branch' : ''} and archives the thread. The task ends as closed unless it is done or has an open pull request. End your turn now with a short goodbye.`
-        : `The thread of ${rec!.name} closes when this turn ends: the bridge then stops this session, keeps its branch and archives the thread. End your turn now with a short goodbye.`,
+        ? `The thread of ${rec!.name} closes when this turn ends: the bridge then stops this session, handles its worktree and branch, and archives the thread. The task ends as closed unless it is done or has an open pull request. ${CLOSE_EFFECT} End your turn now with a short goodbye.`
+        : `The thread of ${rec!.name} closes when this turn ends: the bridge then stops this session, handles its worktree and branch, and archives the thread. ${CLOSE_EFFECT} End your turn now with a short goodbye.`,
     )
   } else {
-    deps.out(`The thread of ${rec!.name} closes once its session is free (at most ${minutes} minutes). Its branch is kept.`)
+    deps.out(`The thread of ${rec!.name} closes once its session is free (at most ${minutes} minutes). ${CLOSE_EFFECT}`)
   }
 }
 

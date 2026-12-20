@@ -6,6 +6,7 @@ import type { ChatPort } from './bridge'
 import { findTranscript } from './transcript'
 import type { DiscordApi, ListedMessage, Member, RenameResult } from './discord-api'
 import { compareIds } from './tasks'
+import type { BranchFate } from './branch-cleanup'
 import type { ForkOpts, HeadlessOpts, RestartOpts, Runner, StartOpts, WakeOpts, WakeResult, WorktreeState } from './runner'
 import type { LiveSession } from './inbox'
 import type { SessionRecord } from './registry'
@@ -122,9 +123,13 @@ export function fakeRunner(
     wake: (o: WakeOpts) => Partial<WakeResult> | Promise<Partial<WakeResult>>
     closeWorktree: (cwd: string, remove: boolean) => WorktreeState | null
     clearJob: (jobId: string, o: { worktreeGone: boolean; branch?: { repo: string; name: string } }) => 'removed' | 'dropped' | 'none'
+    /** Default: the branch is kept because no pull request was found. */
+    settleBranch: (o: { repo: string; branch: string; worktreeGone: boolean }) => BranchFate | null
   }> = {},
 ) {
   const calls: { fn: string; opts: unknown }[] = []
+  /** settleBranch calls, kept apart from `calls` so the order of the session and job steps stays easy to check. */
+  const branchCalls: { repo: string; branch: string; worktreeGone: boolean }[] = []
   const runner: Runner = {
     async headless(o) {
       calls.push({ fn: 'headless', opts: o })
@@ -167,8 +172,13 @@ export function fakeRunner(
     async gitRoot(cwd) {
       return cwd
     },
+    async settleBranch(o) {
+      branchCalls.push(o)
+      if (hooks.settleBranch) return hooks.settleBranch(o)
+      return o.branch ? { branch: o.branch, deleted: false, reason: o.worktreeGone ? 'no-pr' : 'worktree-kept' } : null
+    },
   }
-  return { runner, calls }
+  return { runner, calls, branchCalls }
 }
 
 export function fakeApi(members: Member[] = [], failThreadMembers = false, renameResult?: (threadId: string, name: string) => RenameResult) {

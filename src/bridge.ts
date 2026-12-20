@@ -9,6 +9,8 @@ import { cleanName, neutralise } from './label'
 import { chunk, MAX_CHUNK_LIMIT } from './format'
 import { route, isPaused, projectRecord } from './routing'
 import { setProjectPaused, type Registry, type SessionRecord } from './registry'
+import { branchLog, type BranchFate } from './branch-cleanup'
+import type { GitHub } from './github'
 import { jobsOfSession, savedOptionsFit, worktreeOfRecord, type JobRecord, type Runner, type WakeResult, type WorktreeState } from './runner'
 import { tidyThreadName, type RenameResult } from './discord-api'
 import {
@@ -101,6 +103,8 @@ export type BridgeDeps = {
   taskClosing?: (name: string) => string[]
   /** How long a requested close waits for the session to be free before it closes anyway. */
   closeTimeoutMs?: number
+  /** Asked for a merged pull request when a closing thread's branch may be deleted. Without it, only the default branch counts as proof. */
+  github?: Pick<GitHub, 'remote' | 'branchPrs'>
   /** /cloud and /local, and threads that run in the cloud without a record. */
   cloud?: {
     command(msg: ChatMessage, kind: 'cloud' | 'local', rec: SessionRecord, ownerId: string): Promise<void>
@@ -780,8 +784,9 @@ export function createBridge(deps: BridgeDeps) {
   const within = (path: string, dir: string) => path === dir || path.startsWith(dir.endsWith('/') ? dir : `${dir}/`)
 
   /**
-   * Close a branch or task thread: post what it leaves behind, stop its background session, keep its
-   * branch, remove its worktree only when nothing would be lost, archive and lock the thread, and mark
+   * Close a branch or task thread: post what it leaves behind, stop its background session, remove its
+   * worktree only when nothing would be lost, delete its branch only when its work is shown to be
+   * merged (settleBranch), archive and lock the thread, and mark
    * the record closed so nothing more is delivered or posted for it. A task thread also settles its
    * task. Returns false when there was nothing to close.
    */
@@ -829,10 +834,12 @@ export function createBridge(deps: BridgeDeps) {
         )
       }
       const tree = await runner.closeWorktree(worktreeOfRecord(claudeHome, rec, jobs, log), stopped, inUse).catch((err) => (log(`${name}: worktree: ${err instanceof Error ? err.message : err}`), null))
-      await clearJobs(rec, jobs, { proc, stopped, tree })
-      await chat.send(rec.threadId, closingNote({ rec, tree, host, stopFailed, extra })).catch(() => {})
+      const fate = await settleThreadBranch(rec, jobs, tree)
+      await clearJobs(rec, jobs, { proc, stopped, tree, keepBranch: !fate?.deleted })
+      await chat.send(rec.threadId, closingNote({ rec, tree, host, stopFailed, extra, branch: fate })).catch(() => {})
       await chat.closeThread(rec.threadId).catch(() => {})
-      log(`${name}: thread closed (session ${stopped ? 'stopped or not running' : `left in ${host}`}${tree ? `, worktree ${tree.removed ? 'removed' : 'kept'}, branch ${tree.branch} kept` : ''})`)
+      const branchWords = fate ? branchLog(fate) : tree?.branch ? `branch ${tree.branch} kept` : ''
+      log(`${name}: thread closed (session ${stopped ? 'stopped or not running' : `left in ${host}`}${tree ? `, worktree ${tree.removed ? 'removed' : 'kept'}` : ''}${branchWords ? `, ${branchWords}` : ''})`)
       return true
     } finally {
       closing.delete(name)
@@ -840,11 +847,30 @@ export function createBridge(deps: BridgeDeps) {
   }
 
   /**
+   * The closing thread's branch, deleted or kept by settleBranch. It is the worktree's branch, or when
+   * no worktree was found, the branch a job record of the session names. Null when there is none.
+   */
+  async function settleThreadBranch(rec: SessionRecord, jobs: JobRecord[], tree: WorktreeState | null): Promise<BranchFate | null> {
+    const job = jobs.find((j) => j.worktreeBranch && j.cwd)
+    const target =
+      tree?.branch && tree.root
+        ? { repo: tree.root, branch: tree.branch, worktreeGone: tree.removed }
+        : !tree && job
+          ? { repo: job.cwd!, branch: job.worktreeBranch!, worktreeGone: !(job.worktreePath && existsSync(job.worktreePath)) }
+          : tree?.branch && job
+            ? { repo: job.cwd!, branch: tree.branch, worktreeGone: tree.removed }
+            : null
+    if (!target) return null
+    return runner.settleBranch(target, deps.github).catch((err) => (log(`${rec.name}: branch ${target.branch}: ${err instanceof Error ? err.message : err}`), null))
+  }
+
+  /**
    * Remove a closing thread's background job records, so none stays in Claude Code's job list or the
    * Claude app. A job a live process still uses (a session left open elsewhere) stays. `claude rm` is
-   * used only once the worktree is gone, since it removes a job's worktree too.
+   * used only once the worktree is gone, since it removes a job's worktree too. A branch it deletes is
+   * put back only when `keepBranch` says the branch is to be kept.
    */
-  async function clearJobs(rec: SessionRecord, jobs: JobRecord[], o: { proc: LiveSession | null; stopped: boolean; tree: WorktreeState | null }): Promise<void> {
+  async function clearJobs(rec: SessionRecord, jobs: JobRecord[], o: { proc: LiveSession | null; stopped: boolean; tree: WorktreeState | null; keepBranch: boolean }): Promise<void> {
     const others = liveSessions(claudeHome, deps.isAlive).filter((s) => !(o.stopped && s.pid === o.proc?.pid))
     for (const job of jobs) {
       const used = others.some((s) => s.jobId === job.id || s.sessionId === rec.claudeSessionId || s.hostSessionId === rec.claudeSessionId)
@@ -853,8 +879,9 @@ export function createBridge(deps: BridgeDeps) {
         continue
       }
       const worktreeGone = o.tree ? o.tree.removed : !(job.worktreePath && existsSync(job.worktreePath))
-      const branch =
-        o.tree?.branch && o.tree.root
+      const branch = !o.keepBranch
+        ? undefined
+        : o.tree?.branch && o.tree.root
           ? { repo: o.tree.root, name: o.tree.branch }
           : job.worktreeBranch && job.cwd
             ? { repo: job.cwd, name: job.worktreeBranch }

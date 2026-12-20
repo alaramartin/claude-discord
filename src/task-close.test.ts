@@ -54,6 +54,7 @@ function setup(opts: { start?: (o: any) => any } = {}) {
     createPrivateRepo: async (_p, name) => ({ owner: 'me', name }),
     listPrs: async () => [],
     branchOnRemote: async () => true,
+    branchPrs: async () => [],
   }
   const errors: string[] = []
   const log = (line: string) => {
@@ -159,7 +160,8 @@ describe('closing a task thread from Discord', () => {
     expect(task()).toMatchObject({ state: 'cancelled' })
     expect(task().threadClosedAt).toBeTruthy()
     const note = t.posted.filter((p) => p.chatId === thread).at(-1)!.text
-    expect(note).toStartWith('Closing this thread. The branch')
+    expect(note).toStartWith('Closing this thread. ')
+    expect(note).toContain('The branch worktree-')
     expect(note).toContain(`The owner closed this task. To run it again: claude-discord task retry ${a}`)
     await t.tick()
     expect(t.shown(a)).toEqual(['🚫'])

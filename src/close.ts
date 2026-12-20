@@ -4,9 +4,14 @@ import { HOST_LABEL, type Host } from './inbox'
 import type { SessionRecord } from './registry'
 import type { WorktreeState } from './runner'
 import type { RenameResult } from './discord-api'
+import { branchLine, type BranchFate } from './branch-cleanup'
 
 /** How long a requested close waits for the session to be free before it closes anyway. */
 export const CLOSE_TIMEOUT_MS = 10 * 60_000
+
+/** What closing a thread does, for the text sessions start with and the `branch close` usage. */
+export const CLOSE_EFFECT =
+  "Closing a thread is the bridge's job, and the session does not need to do any of it: the bridge removes the thread's worktree when it has nothing uncommitted and nothing unpushed, and deletes its local branch when the branch's pull request is merged or the branch is in the default branch. Whatever it keeps is named in the closing note with the reason."
 
 export type ThreadChoice = { rec: SessionRecord; label: string }
 
@@ -67,13 +72,13 @@ export function renameFailure(r: Exclude<RenameResult, { ok: true }>): string {
 }
 
 /** The note posted in a thread as it closes. */
-export function closingNote(o: { rec: SessionRecord; tree: WorktreeState | null; host: Host; stopFailed?: boolean; extra?: string[] }): string {
+export function closingNote(o: { rec: SessionRecord; tree: WorktreeState | null; host: Host; stopFailed?: boolean; extra?: string[]; branch?: BranchFate | null }): string {
   const { tree } = o
   const lines = [
     !tree
       ? `Closing this thread (${o.rec.name}).`
       : tree.branch
-        ? `Closing this thread. The branch ${tree.branch} is kept.`
+        ? 'Closing this thread.'
         : `Closing this thread. Its worktree had no branch checked out${tree.head ? ` (it was at commit ${tree.head})` : ''}.`,
   ]
   if (tree?.removed) lines.push('Its worktree had nothing uncommitted or unpushed and was removed.')
@@ -83,6 +88,8 @@ export function closingNote(o: { rec: SessionRecord; tree: WorktreeState | null;
   else if (tree?.locked !== undefined) lines.push(`The worktree at ${tree.path} is locked${tree.locked ? ` (${tree.locked})` : ''}. It was left in place.`)
   else if (tree?.refused !== undefined) lines.push(`Git did not remove the worktree at ${tree.path}${tree.refused ? ` (${tree.refused})` : ''}. It was left in place.`)
   else if (tree) lines.push(`The worktree at ${tree.path} was left in place.`)
+  if (o.branch) lines.push(branchLine(o.branch))
+  else if (tree?.branch) lines.push(`The branch ${tree.branch} is kept.`)
   if (o.stopFailed) lines.push('Its background session did not stop; the owner can stop it on their computer.')
   else if (o.host === 'desktop' || o.host === 'terminal') lines.push(`Its session is still open in ${HOST_LABEL[o.host]} and no longer gets messages from Discord.`)
   lines.push(...(o.extra ?? []))

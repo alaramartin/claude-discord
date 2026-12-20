@@ -201,6 +201,7 @@ async function main() {
     },
     listPrs: async () => [],
     branchOnRemote: async () => false,
+    branchPrs: async () => [],
   }
   const home = reg.home
   const cliPath = `CLAUDE_DISCORD_HOME=${home} ${join(import.meta.dir, '..', 'bin', 'claude-discord')}`
