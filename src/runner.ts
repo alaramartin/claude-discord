@@ -1,4 +1,4 @@
-import { existsSync, realpathSync, rmSync } from 'fs'
+import { existsSync, readdirSync, readFileSync, realpathSync, rmSync } from 'fs'
 import { join, resolve } from 'path'
 import type { Effort, PermissionMode } from './registry'
 
@@ -46,10 +46,16 @@ export type Runner = {
   /** Stop and remove a background session. */
   remove(jobId: string): Promise<void>
   /**
-   * Stop a background session and drop its job record, leaving its worktree and branch alone. Returns
-   * false when the process is still running afterwards.
+   * Stop a background session's process, leaving its job record, worktree and branch alone. Returns
+   * false when the process is still running afterwards. `clearJob` removes the job record.
    */
   stop(jobId: string): Promise<boolean>
+  /**
+   * Remove a job record from Claude Code's job list. With `worktreeGone`, `claude rm` does it (it also
+   * clears the job from the Claude app); the branch named in `branch` is put back at its commit if
+   * `claude rm` deleted it. Otherwise, or when `claude rm` leaves the record, the job folder is deleted.
+   */
+  clearJob(jobId: string, o: { worktreeGone: boolean; branch?: { repo: string; name: string } }): Promise<'removed' | 'dropped' | 'none'>
   /**
    * What is left in the linked git worktree containing `cwd`, and with `remove`, remove it when it has
    * nothing uncommitted (untracked files included), no commits missing from every remote, and `inUse`
@@ -142,6 +148,8 @@ export type Worktree = {
 
 export type WorktreeState = {
   path: string
+  /** The repository's main working tree. */
+  root?: string
   /** Empty on a detached HEAD; `head` then names the commit. */
   branch: string
   head?: string
@@ -225,6 +233,32 @@ async function worktreeOf(cwd: string, exec: Exec = run): Promise<Worktree | nul
   }
 }
 
+/** What a background job's `<claudeHome>/jobs/<id>/state.json` says about it. */
+export type JobRecord = { id: string; sessionId?: string; resumeSessionId?: string; cwd?: string; worktreePath?: string; worktreeBranch?: string; state?: string }
+
+/** The background job records whose session id (or the session they resume) is one of `sessionIds`. */
+export function jobsOfSession(claudeHome: string, sessionIds: string[]): JobRecord[] {
+  const dir = join(claudeHome, 'jobs')
+  let names: string[]
+  try {
+    names = readdirSync(dir)
+  } catch {
+    return []
+  }
+  const ids = new Set(sessionIds.filter(Boolean))
+  const out: JobRecord[] = []
+  for (const id of names) {
+    if (!/^[0-9a-f]{8}$/.test(id)) continue
+    try {
+      const d = JSON.parse(readFileSync(join(dir, id, 'state.json'), 'utf8')) as Record<string, unknown>
+      const str = (k: string) => (typeof d[k] === 'string' && d[k] ? (d[k] as string) : undefined)
+      const job: JobRecord = { id, sessionId: str('sessionId'), resumeSessionId: str('resumeSessionId'), cwd: str('cwd'), worktreePath: str('worktreePath'), worktreeBranch: str('worktreeBranch'), state: str('state') }
+      if ((job.sessionId && ids.has(job.sessionId)) || (job.resumeSessionId && ids.has(job.resumeSessionId))) out.push(job)
+    } catch {}
+  }
+  return out
+}
+
 /** Pid of the Claude Code session that wrote this lock reason ("claude session <name> (pid <n> start …)"), else null. */
 export function claudeLockPid(reason: string): number | null {
   const m = /^claude session \S.* \(pid (\d+)(?: start [^)]*)?\)$/.exec(reason.trim())
@@ -276,9 +310,13 @@ export function createRunner(claude = 'claude', opts: RunnerOpts = {}): Runner {
    * when `claude rm` keeps a job because its worktree has work in it.
    */
   function dropJobRecord(jobId: string): void {
-    if (!/^[0-9a-f]{8}$/.test(jobId) || !opts.claudeHome) return
-    rmSync(join(opts.claudeHome, 'jobs', jobId), { recursive: true, force: true })
+    const dir = jobDir(jobId)
+    if (dir) rmSync(dir, { recursive: true, force: true })
   }
+  function jobDir(jobId: string): string | null {
+    return /^[0-9a-f]{8}$/.test(jobId) && opts.claudeHome ? join(opts.claudeHome, 'jobs', jobId) : null
+  }
+  const lastLine = (r: ExecResult) => (r.stderr || r.stdout).trim().split('\n').at(-1) ?? ''
 
   /** `claude stop`, then wait up to 20 seconds for the process to exit. Returns whether it did. */
   async function stopJob(jobId: string): Promise<boolean> {
@@ -351,13 +389,36 @@ export function createRunner(claude = 'claude', opts: RunnerOpts = {}): Runner {
     async remove(jobId) {
       await exec([claude, 'stop', jobId], here(), 30_000)
       await wait(2000)
-      await exec([claude, 'rm', jobId], here(), 30_000)
+      const rm = await exec([claude, 'rm', jobId], here(), 30_000)
+      if (jobDir(jobId) && existsSync(jobDir(jobId)!)) {
+        log(`job ${jobId}: claude rm left the job record (${lastLine(rm)}); deleting it`)
+        dropJobRecord(jobId)
+      }
     },
     async stop(jobId) {
-      // `claude rm` would delete a clean worktree together with its branch, so only the job record goes.
-      if (!(await stopJob(jobId))) return false
+      return stopJob(jobId)
+    },
+    async clearJob(jobId, o) {
+      const dir = jobDir(jobId)
+      if (!dir || !existsSync(dir)) return 'none'
+      if (o.worktreeGone) {
+        const commitOf = async (b: { repo: string; name: string }) => {
+          const r = await exec(['git', '-C', b.repo, 'rev-parse', '--verify', '--quiet', `refs/heads/${b.name}^{commit}`], b.repo, 10_000).catch(() => null)
+          return r && r.code === 0 ? r.stdout.trim() || null : null
+        }
+        const b = o.branch && existsSync(o.branch.repo) ? o.branch : undefined
+        const commit = b ? await commitOf(b) : null
+        const rm = await exec([claude, 'rm', jobId], here(), 30_000)
+        // `claude rm` deletes a job's branch together with a clean worktree; the branch is always kept.
+        if (b && commit && !(await commitOf(b))) {
+          const back = await exec(['git', '-C', b.repo, 'branch', b.name, commit], b.repo, 10_000)
+          log(back.code === 0 ? `job ${jobId}: claude rm deleted the branch ${b.name}; recreated it at ${commit}` : `job ${jobId}: could not recreate the branch ${b.name} at ${commit}: ${lastLine(back)}`)
+        }
+        if (rm.code === 0 && !existsSync(dir)) return 'removed'
+        log(`job ${jobId}: claude rm did not remove the job record (${lastLine(rm)}); deleting its folder`)
+      }
       dropJobRecord(jobId)
-      return true
+      return 'dropped'
     },
     async closeWorktree(cwd, remove, inUse) {
       const tree = await worktreeOf(cwd, exec)
@@ -365,7 +426,7 @@ export function createRunner(claude = 'claude', opts: RunnerOpts = {}): Runner {
       const path = tree.path
       // Never act on the main working tree, whatever the recorded path said.
       if (real(path) === real(tree.root)) return null
-      const state: WorktreeState = { path, branch: tree.branch, ...(tree.head ? { head: tree.head } : {}), dirty: true, unpushed: 0, removed: false }
+      const state: WorktreeState = { path, root: tree.root, branch: tree.branch, ...(tree.head ? { head: tree.head } : {}), dirty: true, unpushed: 0, removed: false }
       const status = await exec(['git', '-C', path, 'status', '--porcelain'], path, 30_000)
       if (status.code !== 0) return state
       state.dirty = status.stdout.trim() !== ''

@@ -120,6 +120,7 @@ export function fakeRunner(
     start: (o: StartOpts) => { sessionId: string; jobId: string; cwd: string } | Promise<{ sessionId: string; jobId: string; cwd: string }>
     restart: (o: RestartOpts) => { sessionId: string; jobId: string }
     closeWorktree: (cwd: string, remove: boolean) => WorktreeState | null
+    clearJob: (jobId: string, o: { worktreeGone: boolean; branch?: { repo: string; name: string } }) => 'removed' | 'dropped' | 'none'
   }> = {},
 ) {
   const calls: { fn: string; opts: unknown }[] = []
@@ -152,6 +153,10 @@ export function fakeRunner(
       calls.push({ fn: 'closeWorktree', opts: { cwd, remove: remove && !busy } })
       const state = hooks.closeWorktree ? hooks.closeWorktree(cwd, remove && !busy) : null
       return state && busy ? { ...state, removed: false, inUse: true } : state
+    },
+    async clearJob(jobId, o) {
+      calls.push({ fn: 'clearJob', opts: { jobId, ...o } })
+      return hooks.clearJob?.(jobId, o) ?? 'dropped'
     },
     async gitRoot(cwd) {
       return cwd

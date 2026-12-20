@@ -9,7 +9,7 @@ import { cleanName, neutralise } from './label'
 import { chunk, MAX_CHUNK_LIMIT } from './format'
 import { route, isPaused, projectRecord } from './routing'
 import { setProjectPaused, type Registry, type SessionRecord } from './registry'
-import type { Runner } from './runner'
+import { jobsOfSession, type JobRecord, type Runner, type WorktreeState } from './runner'
 import { tidyThreadName, type RenameResult } from './discord-api'
 import {
   classify,
@@ -620,6 +620,8 @@ export function createBridge(deps: BridgeDeps) {
 
       const proc = live(rec)
       const host = hostOf(proc)
+      // Job records of this session, read before anything is stopped or removed.
+      const jobs = jobsOfSession(claudeHome, [rec.claudeSessionId])
       let stopped = host === 'none'
       let stopFailed = false
       if (host === 'background') {
@@ -635,7 +637,8 @@ export function createBridge(deps: BridgeDeps) {
           liveSessions(claudeHome, deps.isAlive).some((s) => !!s.cwd && inside(s.cwd) && !(stopped && s.pid === proc?.pid))
         )
       }
-      const tree = await runner.closeWorktree(worktreeOfRecord(rec), stopped, inUse).catch((err) => (log(`${name}: worktree: ${err instanceof Error ? err.message : err}`), null))
+      const tree = await runner.closeWorktree(worktreeOfRecord(rec, jobs), stopped, inUse).catch((err) => (log(`${name}: worktree: ${err instanceof Error ? err.message : err}`), null))
+      await clearJobs(rec, jobs, { proc, stopped, tree })
       await chat.send(rec.threadId, closingNote({ rec, tree, host, stopFailed, extra })).catch(() => {})
       await chat.closeThread(rec.threadId).catch(() => {})
       log(`${name}: thread closed (session ${stopped ? 'stopped or not running' : `left in ${host}`}${tree ? `, worktree ${tree.removed ? 'removed' : 'kept'}, branch ${tree.branch} kept` : ''})`)
@@ -650,7 +653,7 @@ export function createBridge(deps: BridgeDeps) {
    * read from the transcript when the record has none, else the record's own folder. Git decides later
    * whether it is a linked worktree.
    */
-  function worktreeOfRecord(rec: SessionRecord): string {
+  function worktreeOfRecord(rec: SessionRecord, jobs: JobRecord[] = []): string {
     if (rec.worktree) return rec.worktree
     try {
       const path = findTranscript(claudeHome, rec.claudeSessionId)
@@ -659,7 +662,32 @@ export function createBridge(deps: BridgeDeps) {
     } catch (err) {
       log(`${rec.name}: reading the transcript for its worktree: ${err instanceof Error ? err.message : err}`)
     }
-    return rec.cwd
+    return jobs.find((j) => j.worktreePath)?.worktreePath ?? rec.cwd
+  }
+
+  /**
+   * Remove a closing thread's background job records, so none stays in Claude Code's job list or the
+   * Claude app. A job a live process still uses (a session left open elsewhere) stays. `claude rm` is
+   * used only once the worktree is gone, since it removes a job's worktree too.
+   */
+  async function clearJobs(rec: SessionRecord, jobs: JobRecord[], o: { proc: LiveSession | null; stopped: boolean; tree: WorktreeState | null }): Promise<void> {
+    const others = liveSessions(claudeHome, deps.isAlive).filter((s) => !(o.stopped && s.pid === o.proc?.pid))
+    for (const job of jobs) {
+      const used = others.some((s) => s.jobId === job.id || s.sessionId === rec.claudeSessionId || s.hostSessionId === rec.claudeSessionId)
+      if (used) {
+        log(`${rec.name}: job ${job.id} is still used by a running session; its record stays`)
+        continue
+      }
+      const worktreeGone = o.tree ? o.tree.removed : !(job.worktreePath && existsSync(job.worktreePath))
+      const branch =
+        o.tree?.branch && o.tree.root
+          ? { repo: o.tree.root, name: o.tree.branch }
+          : job.worktreeBranch && job.cwd
+            ? { repo: job.cwd, name: job.worktreeBranch }
+            : undefined
+      const r = await runner.clearJob(job.id, { worktreeGone, ...(branch ? { branch } : {}) }).catch((err) => (log(`${rec.name}: job ${job.id}: ${err instanceof Error ? err.message : err}`), 'none' as const))
+      if (r !== 'none') log(`${rec.name}: job ${job.id} ${r === 'removed' ? 'removed with claude rm' : 'record deleted'}`)
+    }
   }
 
   /** A close asked for with `branch close` happens once the session is free, or after the timeout. */

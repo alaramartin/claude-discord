@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'fs'
 import { basename, dirname, join } from 'path'
 import { createBridge, type ChatMessage } from './bridge'
 import { runCli, type CliDeps } from './cli'
@@ -8,7 +8,7 @@ import { DONE_ONLY_IN_TASKS, matchThreads } from './close'
 import { NOT_OWNER, parseControl } from './control'
 import { openRegistry, type Registry } from './registry'
 import type { RenameResult } from './discord-api'
-import { createRunner, run, type WorktreeState } from './runner'
+import { createRunner, jobsOfSession, run, type Exec, type Runner, type WorktreeState } from './runner'
 import { entry, fakeApi, fakeChat, fakeClaudeHome, fakeRunner, record, tempDir } from './testing'
 
 const GUILD = 'G'
@@ -665,5 +665,149 @@ describe('renaming threads', () => {
     expect(await runCli(['branch', 'rename', 'closed-docs', 'docs'], deps({}))).toBe(0)
     expect(await runCli(['branch', 'rename', 'proj', 'x'], deps({}))).toBe(1)
     expect(lines.at(-1)).toContain('not a thread')
+  })
+})
+
+describe('job records on close', () => {
+  const job = (id: string, state: Record<string, unknown>) => {
+    mkdirSync(join(home.root, 'jobs', id), { recursive: true })
+    writeFileSync(join(home.root, 'jobs', id, 'state.json'), JSON.stringify({ state: 'idle', ...state }))
+    return join(home.root, 'jobs', id)
+  }
+  function setupJobs(o: { tree?: WorktreeState | null; live?: Parameters<typeof home.live>[0]; runner?: Runner } = {}) {
+    const { chat, posted, closedThreads } = fakeChat({ C1: 'proj', T1: 'fix' })
+    const fake = fakeRunner({ closeWorktree: (_c, remove) => (o.tree === undefined ? { ...clean, removed: remove } : o.tree) })
+    if (o.live) home.live(o.live)
+    const notes: string[] = []
+    const bridge = createBridge({ registry: reg, claudeHome: home.root, runner: o.runner ?? fake.runner, chat, isAlive: () => true, pollMs: 5, settleMs: 0, inject: async (_s, _t, id) => id, log: (l) => notes.push(l) })
+    const close = async () => {
+      await bridge.handleMessage(msg({}))
+      await bridge.idle()
+      expect(closedThreads).toEqual(['T1'])
+      return posted.at(-1)!.text
+    }
+    return { close, calls: fake.calls, notes }
+  }
+
+  test('nothing running, worktree removed: the leftover job is cleared with claude rm; other sessions\' jobs are untouched', async () => {
+    job('0badf00d', { sessionId: TSID, worktreePath: TREE, worktreeBranch: 'worktree-fix', cwd: '/work/demo' })
+    const other = job('0ther000', { sessionId: 'aaaaaaaa-0000-4000-8000-000000000009' })
+    const t = setupJobs()
+    await t.close()
+    expect(t.calls.map((c) => c.fn)).toEqual(['closeWorktree', 'clearJob'])
+    expect(t.calls[1].opts).toEqual({ jobId: '0badf00d', worktreeGone: true, branch: { repo: '/work/demo', name: 'worktree-fix' } })
+    expect(existsSync(other)).toBe(true)
+  })
+
+  test('a kept worktree: the job is cleared without claude rm', async () => {
+    job('0badf00d', { sessionId: TSID })
+    const t = setupJobs({ tree: { path: TREE, branch: 'worktree-fix', dirty: true, unpushed: 0, removed: false } })
+    await t.close()
+    expect(t.calls.find((c) => c.fn === 'clearJob')!.opts).toMatchObject({ jobId: '0badf00d', worktreeGone: false })
+  })
+
+  test('a running background session: stopped, worktree handled, then its job cleared', async () => {
+    job('feed0001', { sessionId: TSID })
+    const t = setupJobs({ live: { pid: 5151, sessionId: TSID, cwd: TREE, name: 'proj--fix', kind: 'bg', status: 'idle', jobId: 'feed0001', messagingSocketPath: '/tmp/none.sock' } })
+    await t.close()
+    expect(t.calls.map((c) => c.fn)).toEqual(['stop', 'closeWorktree', 'clearJob'])
+    expect(t.calls[2].opts).toMatchObject({ jobId: 'feed0001', worktreeGone: true })
+  })
+
+  test('a session left running in the desktop app keeps its job record', async () => {
+    const dir = job('feed0001', { sessionId: TSID })
+    const t = setupJobs({ live: { pid: 6161, sessionId: TSID, cwd: TREE, entrypoint: 'claude-desktop', kind: 'interactive', status: 'idle' } })
+    await t.close()
+    expect(t.calls.map((c) => c.fn)).not.toContain('clearJob')
+    expect(existsSync(dir)).toBe(true)
+    expect(t.notes.join('\n')).toContain('job feed0001 is still used by a running session')
+  })
+
+  describe('the real runner with a fake claude', () => {
+    const git = async (cwd: string, ...args: string[]) => {
+      const r = await run(['git', ...args], cwd)
+      if (r.code !== 0) throw new Error(r.stderr)
+      return r.stdout.trim()
+    }
+    /** `claude rm` that deletes the job folder and, like Claude Code with a clean worktree, the branch; or fails. */
+    function claudeFake(o: { repo?: string; branch?: string; fail?: string }) {
+      const seen: string[] = []
+      const exec: Exec = async (cmd, cwd, t) => {
+        if (cmd[0] === 'git') return run(cmd, cwd, t)
+        seen.push(cmd.slice(1).join(' '))
+        if (cmd[1] === 'rm') {
+          if (o.fail) return { code: 1, stdout: '', stderr: o.fail }
+          rmSync(join(home.root, 'jobs', cmd[2]), { recursive: true, force: true })
+          if (o.repo && o.branch) await run(['git', '-C', o.repo, 'branch', '-D', o.branch], o.repo)
+          return { code: 0, stdout: `removed ${cmd[2]}`, stderr: '' }
+        }
+        return { code: 0, stdout: '[]', stderr: '' }
+      }
+      const notes: string[] = []
+      return { runner: createRunner('claude', { claudeHome: home.root, exec, sleep: async () => {}, log: (l) => notes.push(l) }), seen, notes }
+    }
+    async function repo() {
+      const root = realpathSync(tempDir('cd-close-job-'))
+      const upstream = join(root, 'up.git')
+      const main = join(root, 'main')
+      mkdirSync(main)
+      await git(root, 'init', '-q', '--bare', upstream)
+      await git(main, 'init', '-q', '-b', 'main')
+      await git(main, '-c', 'user.email=t@e', '-c', 'user.name=T', 'commit', '-q', '--allow-empty', '-m', 'x')
+      await git(main, 'remote', 'add', 'origin', upstream)
+      await git(main, 'push', '-q', 'origin', 'main')
+      const tree = join(main, '.claude', 'worktrees', 'fix')
+      await git(main, 'worktree', 'add', '-q', '-b', 'worktree-fix', tree)
+      await git(tree, 'push', '-q', 'origin', 'worktree-fix')
+      return { main, tree }
+    }
+
+    test('close with nothing running: worktree removed, claude rm clears the job, the branch is put back at its commit', async () => {
+      const { main, tree } = await repo()
+      const commit = await git(main, 'rev-parse', 'worktree-fix')
+      reg.update('proj--fix', { cwd: main, worktree: tree })
+      const dir = job('0badf00d', { sessionId: TSID, worktreePath: tree, worktreeBranch: 'worktree-fix', cwd: main })
+      const f = claudeFake({ repo: main, branch: 'worktree-fix' })
+      const note = await setupJobs({ runner: f.runner }).close()
+      expect(note).toContain('was removed')
+      expect(f.seen).toEqual(['rm 0badf00d'])
+      expect(existsSync(dir)).toBe(false)
+      expect(existsSync(tree)).toBe(false)
+      expect(await git(main, 'rev-parse', 'worktree-fix')).toBe(commit)
+      expect(f.notes.join('\n')).toContain(`claude rm deleted the branch worktree-fix; recreated it at ${commit}`)
+    })
+
+    test('claude rm failing (the background service may be restarting): the job folder is deleted', async () => {
+      const dir = job('0badf00d', { sessionId: TSID, state: 'blocked' })
+      const f = claudeFake({ fail: 'Error: the background service may be restarting' })
+      expect(await f.runner.clearJob('0badf00d', { worktreeGone: true })).toBe('dropped')
+      expect(existsSync(dir)).toBe(false)
+      expect(f.notes.join('\n')).toContain('claude rm did not remove the job record (Error: the background service may be restarting)')
+    })
+
+    test('a kept worktree: claude rm is never run, the folder is deleted', async () => {
+      const dir = job('0badf00d', { sessionId: TSID })
+      const f = claudeFake({})
+      expect(await f.runner.clearJob('0badf00d', { worktreeGone: false })).toBe('dropped')
+      expect(f.seen).toEqual([])
+      expect(existsSync(dir)).toBe(false)
+      expect(await f.runner.clearJob('0badf00d', { worktreeGone: true })).toBe('none')
+    })
+
+    test('remove (the merge clean-up) deletes a job record that claude rm leaves behind', async () => {
+      const dir = job('0badf00d', { sessionId: TSID })
+      const f = claudeFake({ fail: 'kept 0badf00d' })
+      await f.runner.remove('0badf00d')
+      expect(f.seen).toEqual(['stop 0badf00d', 'rm 0badf00d'])
+      expect(existsSync(dir)).toBe(false)
+    })
+
+    test('jobsOfSession matches on the session id or the session it resumes, never the name', () => {
+      job('0badf00d', { sessionId: TSID, name: 'proj--fix' })
+      job('0000beef', { sessionId: 'x', resumeSessionId: TSID })
+      job('0ther000', { sessionId: 'y', name: 'proj--fix' })
+      job('not-a-job', { sessionId: TSID })
+      expect(jobsOfSession(home.root, [TSID]).map((j) => j.id).sort()).toEqual(['0000beef', '0badf00d'])
+    })
   })
 })
