@@ -53,6 +53,14 @@ describe('route', () => {
     expect(route(msg({ channelId: 'C2', authorId: 'M2' }), records, config)).toEqual({ deliverTo: 'beta' })
   })
 
+  test('a message that starts with /aside reaches nobody', () => {
+    for (const content of ['/aside lunch?', '!aside', '  /ASIDE\nsecond line', '/aside cut off from claude']) {
+      expect(route(msg({ content }), records, config)).toEqual({ drop: 'aside' })
+    }
+    expect(route(msg({ content: '/asides are fun' }), records, config)).toEqual({ deliverTo: 'alpha' })
+    expect(route(msg({ content: 'put it /aside' }), records, config)).toEqual({ deliverTo: 'alpha' })
+  })
+
   test('unclaimed thread goes to the parent project', () => {
     expect(route(msg({ channelId: 'T9', parentId: 'C1' }), records, config)).toEqual({ deliverTo: 'alpha' })
   })

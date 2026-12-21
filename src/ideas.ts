@@ -36,6 +36,14 @@ export function stripNoteMarkers(text: string): string {
     .trim()
 }
 
+/**
+ * Whether a message is for the people in the chat only: it starts with /aside or !aside. Nothing
+ * gives it to Claude, acts on it or marks it.
+ */
+export function isAside(text: string): boolean {
+  return /^\s*[/!]aside(?![\w-])/i.test(text)
+}
+
 /** Leading "[tag]" and "(model)", then the request. */
 export function parseIdea(text: string): Idea {
   let rest = text.trim()

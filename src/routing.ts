@@ -1,4 +1,5 @@
 import { parseControl, type ControlCommand } from './control'
+import { isAside } from './ideas'
 import type { Config, SessionRecord } from './registry'
 
 export type InboundMessage = {
@@ -59,6 +60,7 @@ export function route(msg: InboundMessage, records: SessionRecord[], config: Con
   if (msg.isSystem) return { drop: 'system message' }
   if (msg.authorIsBot) return { drop: 'bot author' }
   if (msg.isDM) return { drop: 'direct message' }
+  if (isAside(msg.content)) return { drop: 'aside' }
 
   const target = chatOwner(msg, records)
   if (!target) return { drop: 'no session for this chat' }

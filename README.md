@@ -29,6 +29,8 @@ The optional cloud part adds a small Cloudflare Worker that checks Discord every
 
 **Talk to Claude.** Write in the channel. Claude's replies appear there, and so does anything you type to the same session on your Mac. Messages are handled one at a time, each as its own turn.
 
+**Talk past Claude.** Start a message with `/aside` and it stays between the people in the channel: Claude never sees it.
+
 **Link a session.** Say "create a Discord channel for this" in any Claude Code session, and Claude links itself and creates the channel.
 
 **Bring someone in.** `claude-discord channel invite <their Discord username>` adds them. If they are not in your server yet, the command prints an invite link to send them. `channel remove <username>` takes them out again.

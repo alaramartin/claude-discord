@@ -50,6 +50,7 @@ Handled by the bridge, never given to Claude. They start with `/` or `!` and are
 
 | Message | Who | Effect |
 | --- | --- | --- |
+| `/aside <message>`, `!aside <message>` | anyone | The message is for the people in the chat. Claude never sees it, and the bot does not react to it or act on it, attachments included. It has to start the message. |
 | `/status` | anyone in the channel | Session name, model, effort, permission mode, paused or not, and where it runs. For a running session the model is the one its latest reply used, with the saved setting beside it when they differ. |
 | `/mode auto\|edits\|ask\|plan` | owner | Changes the permission mode. `bypass` is always refused. |
 | `/model <name>` | owner | Changes the model. |

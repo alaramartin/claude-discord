@@ -15,7 +15,7 @@ import { toChannelName, type DiscordApi } from './discord-api'
 import type { GitHub } from './github'
 import { parsePrUrl, sameRepo } from './github'
 import type { LiveSession } from './inbox'
-import { isNote, isThumbsUp, parseIdea, stripNoteMarkers } from './ideas'
+import { isAside, isNote, isThumbsUp, parseIdea, stripNoteMarkers } from './ideas'
 import { expandHome, findCandidates, guessProject, matchProject, parseProjectAnswer, type Candidate } from './projects'
 import { slugify, uniqueName, type Config, type Registry, type SessionRecord } from './registry'
 import type { Runner } from './runner'
@@ -121,7 +121,7 @@ export function createTaskEngine(deps: TaskEngineDeps) {
 
   function newIdea(m: { id: string; chatId: string; authorId: string; authorName: string; content: string }, fixedProject: string | null): void {
     const c = config()
-    if (!c || tasks.get(m.id)) return
+    if (!c || tasks.get(m.id) || isAside(m.content)) return
     const base: Task = {
       id: m.id,
       source: { kind: 'idea', channelId: m.chatId, messageId: m.id, authorId: m.authorId, authorName: m.authorName },
@@ -182,6 +182,7 @@ export function createTaskEngine(deps: TaskEngineDeps) {
     const feed = c?.feedback?.find((f) => f.channelId === channelId)
     if (!c || !feed || tasks.get(messageId)) return
     const m = await api.getMessage(channelId, messageId)
+    if (isAside(m.content)) return
     const project = registry.get(feed.project)
     tasks.put({
       id: messageId,
@@ -206,6 +207,8 @@ export function createTaskEngine(deps: TaskEngineDeps) {
   async function onMessage(m: ChatMessage): Promise<boolean> {
     const c = config()
     if (!c || m.guildId !== c.guildId || m.isSystem) return false
+    // Handled here so that it neither answers a task's question nor reaches its session.
+    if (isAside(m.content)) return true
     const owner = m.authorId === c.ownerId
     const cmd = m.authorIsBot ? null : parseControl(m.content)
     const closeCmd = cmd && (cmd.kind === 'done' || (cmd.kind === 'close' && !cmd.name)) ? cmd : null
