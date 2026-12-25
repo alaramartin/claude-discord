@@ -8,6 +8,7 @@ import {
   feedbackStep,
   fireFailureText,
   fireRoutine,
+  historyLines,
   ideaStep,
   isCommand,
   markerRepo,
@@ -197,6 +198,19 @@ describe('#ideas and #feedback', () => {
     expect(takeSource(msg(OWNER, '[site] x', MIN, { reactions: mine('⚠️') }), { from: 'idea', config: notAttached })).toEqual({ kind: 'skip' })
     expect(takeSource(msg(OWNER, '[site] x', MIN, { reactions: mine('🟦') }), { from: 'idea', config })).toMatchObject({ kind: 'refuse', reason: 'mac' })
     expect(takeSource(msg(MEMBER, 'dark mode', MIN), { from: 'feedback', config, feedbackProject: 'site' })).toMatchObject({ kind: 'fire', text: 'dark mode' })
+  })
+})
+
+describe('/aside', () => {
+  const aside = msg(OWNER, '/aside lunch?', 11 * MIN)
+
+  test('asks for no run, is never offered to the cloud and is left out of the history', () => {
+    expect(isCommand(aside.content)).toBe(true)
+    expect(ideaStep(aside, { ownerId: OWNER, now: NOW })).toBe('skip')
+    expect(feedbackStep({ ...aside, reactions: [{ emoji: '👍', me: false }] })).toBe('skip')
+    const lines = historyLines([aside, msg(OWNER, 'fix it', MIN)], { ownerId: OWNER, botId: BOT, memberIds: [] })
+    expect(lines).toContain('fix it')
+    expect(lines).not.toContain('lunch')
   })
 })
 

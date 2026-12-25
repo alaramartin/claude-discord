@@ -215,6 +215,17 @@ describe('#ideas', () => {
     expect(t.apiCalls.filter((x) => x.fn === 'createThread').map((x) => x.args[2])).toEqual([a, c])
   })
 
+  test('/aside is not a task and does not answer a question', async () => {
+    const t = setup({ config: { ideaThreads: 'idea-message' } })
+    const skipped = await t.idea('/aside [widgets] just thinking out loud')
+    expect(store.get(skipped)).toBeNull()
+    const a = await t.idea('[site] fix the header')
+    await t.engine.tick()
+    const qid = store.get(a)!.question!.messageId!
+    expect(await t.engine.onMessage(t.msg({ content: '/aside 2', replyTo: qid }))).toBe(true)
+    expect(store.get(a)!.state).toBe('question')
+  })
+
   test('ambiguous tag: numbered question mentioning the owner, answered by a reply, alias learned', async () => {
     const t = setup({ config: { ideaThreads: 'idea-message' } })
     const a = await t.idea('[site] fix the header')

@@ -11,7 +11,7 @@
  *   and "☁️ Cloud run `r-…` ended.", which the run posts itself.
  * - People's messages get the bot's 🟦 when a run has read them and 🟩 when it is done with them.
  */
-import { isNote, parseIdea, stripNoteMarkers } from './ideas'
+import { isAside, isNote, parseIdea, stripNoteMarkers } from './ideas'
 import { matchProject } from './match'
 
 export const CLOUD = '☁️'
@@ -257,7 +257,7 @@ export type IdeaStep = 'skip' | 'check-cloud' | 'ask-unreachable'
  */
 export function ideaStep(m: CoreMessage, o: { ownerId: string; now: number }): IdeaStep {
   if (!isHuman(m) || m.authorId !== o.ownerId || m.replyTo) return 'skip'
-  if (cloudClaimed(m)) return 'skip'
+  if (cloudClaimed(m) || isAside(m.content)) return 'skip'
   if (anyone(m, CLOUD)) return 'check-cloud'
   if (bridgeClaimed(m) || mine(m, ASKED) || mine(m, WARNED)) return 'skip'
   if (isNote(m.content)) return 'skip'
@@ -269,7 +269,7 @@ export const UNREACHABLE_TEXT = `The Mac is not reachable right now. React ${CLO
 
 /** A #feedback message with a 👍 that nobody claimed: its 👍 users are checked for the owner. */
 export function feedbackStep(m: CoreMessage): 'skip' | 'check-thumbs' {
-  if (!isHuman(m)) return 'skip'
+  if (!isHuman(m) || isAside(m.content)) return 'skip'
   if (m.reactions.some((r) => r.me)) return 'skip'
   return m.reactions.some((r) => /^👍[\u{1F3FB}-\u{1F3FF}]?$/u.test(r.emoji)) ? 'check-thumbs' : 'skip'
 }
@@ -493,7 +493,7 @@ const enc = (e: string) => encodeURIComponent(e)
 export function historyLines(messages: CoreMessage[], o: { ownerId: string; botId: string; memberIds: string[] }): string {
   return [...messages]
     .sort((a, b) => compareSnowflakes(a.id, b.id))
-    .filter((m) => !m.isSystem && m.content.trim())
+    .filter((m) => !m.isSystem && m.content.trim() && !isAside(m.content))
     .map((m) => {
       const who =
         m.authorId === o.botId
@@ -569,6 +569,7 @@ export function buildPayload(p: PayloadInput): string {
     [
       'Call the Discord API with plain curl and no Authorization header; the environment adds the bot\'s.',
       `Read: ${read} (sort by id; results are newest first).`,
+      'A message that starts with /aside or !aside is people talking among themselves. Skip it: do not act on it, answer it or react to it.',
       `Post: ${post}, where body.json is {"content": "...", "allowed_mentions": {"parse": []}}. Build it with python3 or jq so quotes and newlines are escaped. At most 2000 characters per message.`,
       `To ask the owner something, mention <@${p.ownerId}> and set "allowed_mentions": {"users": ["${p.ownerId}"]}.`,
       `Mark a message you have read: ${react(WORKING)}. When you are done with it, add ${DONE} the same way and remove ${WORKING} with ${unreact(WORKING)}.`,
