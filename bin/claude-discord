@@ -1,4 +1,6 @@
 #!/usr/bin/env bun
-import { main } from '../src/main'
+// In this order, and awaited one at a time: the proxy has to be in place before discord.js loads.
+await import('../src/proxy')
+const { main } = await import('../src/main')
 
 process.exit(await main(process.argv.slice(2)))

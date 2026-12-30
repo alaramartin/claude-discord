@@ -125,6 +125,16 @@ claude-discord bridge install
 
 The log is at `~/Library/Logs/claude-discord/bridge.log`. `claude-discord bridge uninstall` removes it again.
 
+### If your network blocks Discord
+
+Run a local HTTP proxy that gets through the block (for example [SpoofDPI](https://github.com/xvzc/SpoofDPI)) and save its address:
+
+```sh
+echo http://127.0.0.1:8080 > ~/.claude/channels/claude-discord/proxy
+```
+
+Restart the bridge. It and the `claude-discord` commands then reach Discord through the proxy whenever the proxy is running. All other traffic goes direct.
+
 ## Link a first session
 
 The easiest way is from inside the session: in the Claude desktop app or a terminal session, ask Claude "create a Discord channel for this session and invite @friend". Claude runs `claude-discord link --invite friend`.
