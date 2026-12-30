@@ -336,6 +336,8 @@ export const entry = {
   prompt: (text: string, extra: object = {}) => ({ type: 'user', uuid: `u-${++n}`, timestamp: new Date().toISOString(), origin: { kind: 'human' }, promptSource: 'typed', message: { role: 'user', content: text }, ...extra }),
   reply: (text: string, stop = 'end_turn') => ({ type: 'assistant', uuid: `a-${++n}`, timestamp: new Date().toISOString(), message: { id: `m-${n}`, role: 'assistant', content: [{ type: 'text', text }], stop_reason: stop } }),
   peer: (text: string, msgId: string) => ({ type: 'user', uuid: `p-${++n}`, timestamp: new Date().toISOString(), isMeta: true, origin: { kind: 'peer', from: 'claude-discord', msg_id: msgId }, message: { role: 'user', content: `Another Claude session sent a message:\n${text}` } }),
+  /** A background subagent's report, which starts a turn when the session is idle. */
+  handBack: (text: string) => ({ type: 'user', uuid: `b-${++n}`, timestamp: new Date().toISOString(), isMeta: true, origin: { kind: 'peer', from: 'agent-1', senderTaskId: 'agent-1', handback: true }, message: { role: 'user', content: `Another Claude session sent a message:\n${text}` } }),
   headless: (text: string) => ({ type: 'user', uuid: `h-${++n}`, timestamp: new Date().toISOString(), promptSource: 'sdk', message: { role: 'user', content: text } }),
   enqueue: (text: string) => ({ type: 'queue-operation', operation: 'enqueue', timestamp: new Date().toISOString(), content: text }),
   /** Interactive sessions write this after every turn. */

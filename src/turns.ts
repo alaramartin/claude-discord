@@ -6,14 +6,15 @@ export type TurnSignal =
   | { start: 'local' }
   | { start: 'peer'; msgId: string }
   | { start: 'headless' }
-  /** A turn the session starts by itself, such as after a background task finishes. */
+  /** A turn the session starts by itself: a background task finished, or a subagent handed back its report. */
   | { start: 'other' }
   | { end: true }
   | null
 
 /**
  * Turn boundaries in a transcript.
- * Start: a prompt typed by the owner, a peer message (carries our msg_id), or the user entry of a turn
+ * Start: a prompt typed by the owner, a peer message (carries our msg_id), a peer message
+ * without one (a background subagent's report, or another session's message), or the user entry of a turn
  * the bridge started without the inbox, text starting with a claude-discord prefix. A headless
  * `claude -p` turn writes it with no origin; a background session started with the message as its
  * prompt writes it with origin "human".
@@ -27,6 +28,7 @@ export function turnSignal(e: Entry): TurnSignal {
   const content = e.message?.content
   if (Array.isArray(content) && content.some((b: any) => b?.type === 'tool_result')) return null
   if (e.origin?.kind === 'peer' && typeof e.origin.msg_id === 'string') return { start: 'peer', msgId: e.origin.msg_id }
+  if (e.origin?.kind === 'peer') return { start: 'other' }
   if (e.origin?.kind === 'task-notification') return { start: 'other' }
   if (e.isMeta || (e.origin && e.origin.kind !== 'human')) return null
   const text = typeof content === 'string' ? content : Array.isArray(content) ? content.map((b: any) => b?.text ?? '').join('') : ''

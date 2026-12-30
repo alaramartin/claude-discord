@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { join } from 'path'
 import { createBridge, NOT_PICKED_UP, RESENT_NOTE, WAITING_NOTICE, type ChatMessage } from './bridge'
-import { SQUARE } from './activity'
+import { createActivity, SQUARE } from './activity'
 import { openRegistry, type Registry } from './registry'
 import { formatElapsed, nextProgressAt, PROGRESS_FIRST_MS, progressText, turnSignal } from './turns'
 import { entry, fakeChat, fakeClaudeHome, fakeRunner, record, tempDir } from './testing'
@@ -540,6 +540,7 @@ describe('progress schedule', () => {
     expect(turnSignal(entry.prompt('[claude-discord] carry on'))).toEqual({ start: 'headless' })
     expect(turnSignal(entry.prompt('[Discord #a · b (owner)] x', { isMeta: true }))).toBeNull()
     expect(turnSignal({ type: 'user', uuid: 'n', origin: { kind: 'task-notification' }, message: { content: '<task-notification>' } })).toEqual({ start: 'other' })
+    expect(turnSignal(entry.handBack('report'))).toEqual({ start: 'other' })
     expect(turnSignal({ type: 'user', uuid: 'r', message: { content: [{ type: 'tool_result', content: 'x' }] } })).toBeNull()
     expect(turnSignal(entry.reply('x'))).toBeNull()
   })
@@ -601,6 +602,55 @@ describe('progress messages', () => {
     const [p] = progress(t)
     expect(p.deleted).toBeUndefined()
     expect(p.text).toBe('This turn ended after 45s without a reply.')
+  })
+
+  test('a turn started by a subagent handing back its report gets a progress message', async () => {
+    const t = await longTurn()
+    home.append(SID, [entry.reply('A subagent is on it.'), entry.turnEnd()])
+    await t.settle()
+    t.advance(60_000)
+    const at = new Date(t.at()).toISOString()
+    home.append(SID, [{ ...entry.handBack('report'), timestamp: at }, entry.tool('Edit', { file_path: '/x/link.ts' })])
+    await t.settle()
+    expect(progress(t)).toEqual([])
+    t.advance(31_000)
+    await t.settle()
+    const [p] = progress(t)
+    expect(p.text).toBe('⏳ Working for 31s\nNow: editing link.ts')
+    home.append(SID, [entry.reply('Checked and merged its work.'), entry.turnEnd()])
+    await t.settle()
+    expect(p.deleted).toBe(true)
+    expect(t.posted.at(-1)!.text).toBe('Checked and merged its work.')
+  })
+
+  test("a new thread's first turn, under way before the bridge follows it, gets a progress message", async () => {
+    const t = setup({ live: true })
+    const child = 'cccccccc-0000-4000-8000-000000000002'
+    const shared = [entry.prompt('earlier work'), entry.reply('done'), entry.turnEnd()]
+    home.write(SID, shared)
+    home.write(child, [...shared, { ...entry.prompt('[claude-discord] You are a branch'), timestamp: new Date(t.at() - 20_000).toISOString() }, entry.tool('Edit', { file_path: '/x/link.ts' }, 'Starting on it.')])
+    home.live({ pid: 4243, sessionId: child, cwd: '/work/demo', status: 'busy' })
+    reg.put(record('proj--fix', { kind: 'thread', parent: 'proj', claudeSessionId: child, channelId: 'C1', threadId: 'T1' }))
+    await t.bridge.poll()
+    t.advance(11_000)
+    await t.settle()
+    expect(progress(t)).toEqual([{ chatId: 'T1', text: '⏳ Working for 31s\n> Starting on it.\nNow: editing link.ts', edits: 0 }])
+  })
+
+  test('background results that arrive together open one turn', () => {
+    const ended: string[] = []
+    const a = createActivity({ chat: fakeChat().chat, registry: reg, log: () => {}, now: () => Date.now(), onTurnEnd: (s) => ended.push(s) })
+    const see = (e: object) => a.onEntry('proj', e, () => 'C1')
+    const notice = () => ({ type: 'user', uuid: crypto.randomUUID(), origin: { kind: 'task-notification' }, message: { content: '<task-notification>' } })
+    for (const e of [notice(), notice(), entry.handBack('report')]) see(e)
+    expect(a.current('proj')).not.toBeNull()
+    expect(ended).toEqual([])
+    see(entry.tool('Bash', { command: 'x' }))
+    // The turn before never wrote its end; the next one closes it.
+    see(entry.handBack('second report'))
+    expect(ended).toEqual(['proj'])
+    see(entry.turnEnd())
+    expect(ended).toEqual(['proj', 'proj'])
   })
 
   test('short turns, paused projects and the config switch get no progress message', async () => {

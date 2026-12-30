@@ -36,6 +36,8 @@ type Turn = {
   /** Chat the turn answers in, where the progress message goes. */
   chatId: string
   replied: boolean
+  /** Set while a turn the session started by itself has no assistant entry yet. */
+  selfStarting?: boolean
   interim?: string
   activity?: string
   lastEntryAt: number
@@ -210,6 +212,8 @@ export function createActivity(deps: ActivityDeps) {
     if (sig && 'start' in sig) {
       // The start entry of a turn picked up from a previous bridge, read again by the poll.
       if (turn?.startUuid && turn.startUuid === e.uuid) return
+      // Several background results can arrive together and open one turn between them.
+      if (sig.start === 'other' && turn?.selfStarting) return
       const at = timeOf(e, now())
       const uuid = typeof e.uuid === 'string' ? e.uuid : undefined
       if (sig.start === 'peer') peerStarted(session, sig.msgId, chatFor('discord'), at)
@@ -219,8 +223,11 @@ export function createActivity(deps: ActivityDeps) {
         if (waited) prompts.delete(waited[0])
         beginTurn(session, chatFor('discord'), at, waited?.[1].ref, undefined, uuid)
       } else beginTurn(session, chatFor(sig.start === 'local' ? 'local' : 'discord'), at, undefined, undefined, uuid)
+      const begun = turns.get(session)
+      if (begun && sig.start === 'other') begun.selfStarting = true
       return
     }
+    if (turn && e.type === 'assistant') turn.selfStarting = false
     if (turn && e.type === 'assistant' && e.message?.stop_reason === 'tool_use' && Array.isArray(e.message.content)) {
       for (const b of e.message.content) {
         if (b?.type === 'text' && typeof b.text === 'string' && b.text.trim()) turn.interim = interimText(b.text)
