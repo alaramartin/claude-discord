@@ -163,6 +163,27 @@ describe('branch', () => {
     expect(t.out.filter((l) => l.startsWith('warning: could not add user')).length).toBe(3)
   })
 
+  test('a session that does not start leaves no thread: deleted, else closed, else named in a warning', async () => {
+    const t = deps()
+    t.d.runner.fork = async () => {
+      throw new Error('no fork')
+    }
+    const run = () => branchSession(t.d, { session: 'site', name: 'x' })
+    await expect(run()).rejects.toThrow('no fork')
+    expect(t.calls.find((c) => c.fn === 'deleteChannel')!.args).toEqual(['TH1'])
+    expect(t.out.at(-1)).toContain('was deleted')
+    t.d.api.deleteChannel = async () => {
+      throw new Error('Missing Permissions')
+    }
+    await expect(run()).rejects.toThrow('no fork')
+    expect(t.calls.find((c) => c.fn === 'renameThread')!.args).toEqual(['TH2', 'x', { closed: true }])
+    expect(t.out.at(-1)).toContain('was closed')
+    t.d.api.renameThread = async () => ({ ok: false, reason: 'error', message: 'down' })
+    await expect(run()).rejects.toThrow('no fork')
+    expect(t.out.at(-1)).toContain('Delete it in Discord')
+    expect(reg.list().map((r) => r.name)).toEqual(['site'])
+  })
+
   test('plain fork when the folder is not a git repo', async () => {
     const t = deps()
     t.d.runner.gitRoot = async () => null

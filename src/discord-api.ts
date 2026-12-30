@@ -1,4 +1,5 @@
 import { readFileSync, statSync } from 'fs'
+import { randomUUID } from 'crypto'
 import { basename } from 'path'
 
 const BASE = 'https://discord.com/api/v10'
@@ -154,6 +155,22 @@ export class DiscordApiError extends Error {
   }
 }
 
+/**
+ * Discord answered with success but the reply had no usable content (seen through a local proxy). The
+ * request took effect; what is missing is the answer, such as the id of what was made.
+ */
+export class EmptyReplyError extends DiscordApiError {
+  constructor(message: string, status: number, hint?: string) {
+    super(message, status, undefined, hint)
+    this.name = 'EmptyReplyError'
+  }
+}
+
+/** When a Discord id was made, ms. */
+const madeAt = (id: string) => Number((BigInt(id) >> 22n) + 1420070400000n)
+/** How far this computer's clock may be off from Discord's when looking for something just made. */
+const CLOCK_SLACK_MS = 60_000
+
 // Permission bits, sent to Discord as decimal strings.
 const VIEW_CHANNEL = 1n << 10n
 const SEND_MESSAGES = 1n << 11n
@@ -173,6 +190,7 @@ export const MEMBER_PERMISSIONS =
   SEND_MESSAGES_IN_THREADS
 
 const MAX_RETRIES = 3
+const EMPTY_RETRY_MS = 200
 const MAX_INVITE_AGE_SECONDS = 604800
 
 /** Discord channel names: lowercase, spaces to hyphens, strip characters Discord rejects, max 100 chars, never empty. */
@@ -210,8 +228,24 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
   async function request<T>(
     method: string,
     path: string,
-    opts: { body?: unknown; form?: () => FormData; needs: string; /** A 429 is thrown at once instead of waited out. */ noRetry?: boolean },
+    opts: {
+      body?: unknown
+      form?: () => FormData
+      needs: string
+      /** A 429 is thrown at once instead of waited out. */
+      noRetry?: boolean
+      /**
+       * What to do when Discord reports success with an empty or cut-off reply.
+       * - 'again': send the request again; right for reads, and for requests Discord recognises as repeats.
+       * - 'accept': return undefined; the change was made and nothing in the reply is needed.
+       * - 'fail': throw EmptyReplyError; the request made something, and sending it again would make another.
+       * Defaults: GET 'again', POST 'fail', anything else 'accept'.
+       */
+      onEmpty?: 'again' | 'accept' | 'fail'
+    },
   ): Promise<T> {
+    const onEmpty = opts.onEmpty ?? (method === 'GET' ? 'again' : method === 'POST' ? 'fail' : 'accept')
+    let empties = 0
     const headers: Record<string, string> = { Authorization: `Bot ${token}` }
     let body: string | undefined
     if (opts.body !== undefined) {
@@ -230,8 +264,21 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
       }
       if (res.ok) {
         if (res.status === 204) return undefined as T
-        const text = await res.text()
-        return (text ? JSON.parse(text) : undefined) as T
+        try {
+          return JSON.parse(await res.text()) as T
+        } catch {
+          // Empty or cut off: handled below.
+        }
+        if (onEmpty === 'accept') return undefined as T
+        if (onEmpty === 'again' && empties++ < MAX_RETRIES) {
+          await sleep(EMPTY_RETRY_MS * empties)
+          continue
+        }
+        throw new EmptyReplyError(
+          `Discord answered ${res.status} to ${method} ${path.split('?')[0]} with an empty reply`,
+          res.status,
+          'The network or the proxy lost the reply.',
+        )
       }
       const data = (await res.json().catch(() => ({}))) as { code?: number; message?: string }
       const message = data.message ?? res.statusText ?? 'request failed'
@@ -243,6 +290,41 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
       )
     }
   }
+
+  /**
+   * Make something, and when Discord's reply is lost, look for what was made instead of asking again.
+   * `find` lists the candidates; the newest one made since the request is it.
+   */
+  async function make<T extends { id: string }>(what: string, create: () => Promise<T>, find: () => Promise<T[]>): Promise<T> {
+    const since = Date.now() - CLOCK_SLACK_MS
+    try {
+      return await create()
+    } catch (err) {
+      if (!(err instanceof EmptyReplyError)) throw err
+      const found = await find().catch(() => [])
+      const mine = found.filter((x) => madeAt(x.id) >= since).sort((a, b) => madeAt(b.id) - madeAt(a.id))[0]
+      if (mine) return mine
+      throw new EmptyReplyError(`${err.message}, and the new ${what} could not be found`, err.status, `The ${what} may exist. Check Discord, and delete it before trying again.`)
+    }
+  }
+
+  type NewChannel = { id: string; name: string; type?: number; permission_overwrites?: { id: string }[] }
+  const createChannel = (guildId: string, botId: string, body: { name: string } & Record<string, unknown>) =>
+    make<NewChannel>(
+      `channel #${body.name}`,
+      () =>
+        request('POST', `/guilds/${guildId}/channels`, {
+          body,
+          needs: 'Manage Channels (and Manage Roles, or every permission being granted, to set overwrites)',
+        }),
+      async () =>
+        (await request<NewChannel[]>('GET', `/guilds/${guildId}/channels`, { needs: 'View Channels' })).filter(
+          (c) => c.type === 0 && c.name === body.name && c.permission_overwrites?.some((o) => o.id === botId),
+        ),
+    )
+
+  /** With a nonce Discord returns the message it already has when the same one is posted again within a few minutes. */
+  const once = () => ({ nonce: randomUUID().replace(/-/g, '').slice(0, 25), enforce_nonce: true })
 
   const memberOverwrite = (id: string) => ({
     id,
@@ -264,7 +346,7 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
 
     async createPrivateChannel({ guildId, name, botId, memberIds, topic, categoryId }) {
       const people = [...new Set([botId, ...memberIds])]
-      const body: Record<string, unknown> = {
+      const body: { name: string } & Record<string, unknown> = {
         name: toChannelName(name),
         type: 0,
         permission_overwrites: [
@@ -274,10 +356,7 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
       }
       if (topic) body.topic = topic.slice(0, 1024)
       if (categoryId) body.parent_id = categoryId
-      const ch = await request<{ id: string; name: string }>('POST', `/guilds/${guildId}/channels`, {
-        body,
-        needs: 'Manage Channels (and Manage Roles, or every permission being granted, to set overwrites)',
-      })
+      const ch = await createChannel(guildId, botId, body)
       return { id: ch.id, name: ch.name }
     },
 
@@ -314,6 +393,8 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
       const inv = await request<{ code: string }>('POST', `/channels/${channelId}/invites`, {
         body: { max_age: maxAge, max_uses: opts.maxUses ?? 1, unique: true, temporary: false },
         needs: 'Create Invite',
+        // An invite whose code was lost is never handed out, and it expires by itself.
+        onEmpty: 'again',
       })
       return { code: inv.code, url: `https://discord.gg/${inv.code}` }
     },
@@ -327,15 +408,16 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
         content: text.slice(0, 2000),
         // Only the users named here are pinged; everything else in the text stays silent.
         allowed_mentions: { parse: [], users: opts.mentionUserIds ?? [] },
+        ...once(),
       }
       if (opts.replyTo) body.message_reference = { message_id: opts.replyTo, fail_if_not_exists: false }
-      const msg = await request<{ id: string }>('POST', `/channels/${channelId}/messages`, { body, needs: 'Send Messages' })
+      const msg = await request<{ id: string }>('POST', `/channels/${channelId}/messages`, { body, needs: 'Send Messages', onEmpty: 'again' })
       return { id: msg.id }
     },
 
     async createPublicChannel({ guildId, name, botId, topic }) {
       const everyone = VIEW_CHANNEL | SEND_MESSAGES | READ_MESSAGE_HISTORY | ADD_REACTIONS
-      const body: Record<string, unknown> = {
+      const body: { name: string } & Record<string, unknown> = {
         name: toChannelName(name),
         type: 0,
         permission_overwrites: [
@@ -344,10 +426,7 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
         ],
       }
       if (topic) body.topic = topic.slice(0, 1024)
-      const ch = await request<{ id: string; name: string }>('POST', `/guilds/${guildId}/channels`, {
-        body,
-        needs: 'Manage Channels (and Manage Roles, or every permission being granted, to set overwrites)',
-      })
+      const ch = await createChannel(guildId, botId, body)
       return { id: ch.id, name: ch.name }
     },
 
@@ -407,6 +486,7 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
       const payload: Record<string, unknown> = {
         allowed_mentions: { parse: [] },
         attachments: parts.map((p, i) => ({ id: i, filename: p.name })),
+        ...once(),
       }
       if (text) payload.content = text.slice(0, 2000)
       const msg = await request<{ id: string }>('POST', `/channels/${channelId}/messages`, {
@@ -417,6 +497,7 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
           return form
         },
         needs: 'Attach Files',
+        onEmpty: 'again',
       })
       return { id: msg.id, attachments: parts.map((p) => ({ name: p.name, size: p.size })) }
     },
@@ -424,15 +505,26 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
     async createThread(channelId, name, fromMessageId) {
       const title = name.trim().slice(0, 100) || 'branch'
       const needs = 'Create Public Threads'
-      const th = fromMessageId
-        ? await request<{ id: string; name: string }>('POST', `/channels/${channelId}/messages/${fromMessageId}/threads`, {
-            body: { name: title, auto_archive_duration: 10080 },
-            needs,
-          })
-        : await request<{ id: string; name: string }>('POST', `/channels/${channelId}/threads`, {
-            body: { name: title, type: 11, auto_archive_duration: 10080 },
-            needs,
-          })
+      if (fromMessageId) {
+        const th = await request<{ id: string; name: string } | undefined>('POST', `/channels/${channelId}/messages/${fromMessageId}/threads`, {
+          body: { name: title, auto_archive_duration: 10080 },
+          needs,
+          onEmpty: 'accept',
+        })
+        // A thread started from a message has that message's id.
+        return { id: th?.id ?? fromMessageId, name: th?.name ?? title }
+      }
+      type NewThread = { id: string; name: string; parent_id?: string; owner_id?: string }
+      const th = await make<NewThread>(
+        `thread "${title}"`,
+        () => request('POST', `/channels/${channelId}/threads`, { body: { name: title, type: 11, auto_archive_duration: 10080 }, needs }),
+        async () => {
+          const { guild_id } = await request<{ guild_id: string }>('GET', `/channels/${channelId}`, { needs: 'View Channels' })
+          const me = await request<{ id: string }>('GET', '/users/@me', { needs: 'none' })
+          const { threads } = await request<{ threads: NewThread[] }>('GET', `/guilds/${guild_id}/threads/active`, { needs: 'View Channels' })
+          return threads.filter((t) => t.parent_id === channelId && t.owner_id === me.id && t.name === title)
+        },
+      )
       return { id: th.id, name: th.name }
     },
 
@@ -457,10 +549,10 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
         const archived = !!ch.thread_metadata?.archived
         const lock = opts.closed || !!ch.thread_metadata?.locked
         if (archived) await request('PATCH', path, { body: { archived: false }, needs })
-        let renamed: { name?: string }
+        let renamed: { name?: string } | undefined
         let leftOpen = false
         try {
-          renamed = await request<{ name?: string }>('PATCH', path, { body: { name }, needs, noRetry: true })
+          renamed = await request<{ name?: string } | undefined>('PATCH', path, { body: { name }, needs, noRetry: true })
         } finally {
           if (archived || opts.closed) {
             try {
@@ -471,7 +563,7 @@ export function createDiscordApi(token: string, fetchImpl: typeof fetch = fetch)
             }
           }
         }
-        return { ok: true, name: renamed.name ?? name, ...(leftOpen ? { leftOpen } : {}) }
+        return { ok: true, name: renamed?.name ?? name, ...(leftOpen ? { leftOpen } : {}) }
       } catch (err) {
         if (err instanceof DiscordApiError && err.status === 429) return { ok: false, reason: 'rate-limited', retryAfterMs: err.retryAfterMs ?? 600_000 }
         if (err instanceof DiscordApiError && (err.code === 50013 || err.code === 50001)) return { ok: false, reason: 'permission', permission: needs }

@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { mkdtempSync, truncateSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { createDiscordApi, DiscordApiError, MAX_FILE_BYTES, toChannelName } from './discord-api'
+import { createDiscordApi, DiscordApiError, EmptyReplyError, MAX_FILE_BYTES, toChannelName } from './discord-api'
 
 type Call = { url: string; method: string; headers: Record<string, string>; body: any }
 
@@ -28,6 +28,9 @@ const empty = () => new Response(null, { status: 204 })
 const BASE = 'https://discord.com/api/v10'
 const MEMBER_BITS = String((1 << 10) | (1 << 11) | (1 << 16) | (1 << 15) | (1 << 6)) // before thread bits
 const FULL = (BigInt(MEMBER_BITS) | (1n << 35n) | (1n << 38n)).toString()
+
+/** Lets Discord recognise a message posted twice. */
+const NONCE = { nonce: expect.stringMatching(/^[0-9a-f]{25}$/), enforce_nonce: true }
 
 describe('requests', () => {
   test('getBotUser and auth header', async () => {
@@ -108,13 +111,14 @@ describe('requests', () => {
     expect(await createDiscordApi('t', f.impl).sendMessage('C', 'hi')).toEqual({ id: 'm1' })
     expect(f.calls[0].url).toBe(`${BASE}/channels/C/messages`)
     expect(f.calls[0].method).toBe('POST')
-    expect(f.calls[0].body).toEqual({ content: 'hi', allowed_mentions: { parse: [], users: [] } })
+    expect(f.calls[0].body).toEqual({ content: 'hi', allowed_mentions: { parse: [], users: [] }, ...NONCE })
   })
 
   test('sendMessage with a mention of one user and a reply', async () => {
     const f = fake([json({ id: 'm2' })])
     await createDiscordApi('t', f.impl).sendMessage('C', '<@U1> which one?', { mentionUserIds: ['U1'], replyTo: 'M0' })
     expect(f.calls[0].body).toEqual({
+      ...NONCE,
       content: '<@U1> which one?',
       allowed_mentions: { parse: [], users: ['U1'] },
       message_reference: { message_id: 'M0', fail_if_not_exists: false },
@@ -345,6 +349,7 @@ describe('sendFiles', () => {
     expect(c.headers['Content-Type']).toBeUndefined()
     const form = c.body as FormData
     expect(JSON.parse(form.get('payload_json') as string)).toEqual({
+      ...NONCE,
       allowed_mentions: { parse: [] },
       attachments: [
         { id: 0, filename: 'shot.png' },
@@ -383,5 +388,74 @@ describe('sendFiles', () => {
     const e = await createDiscordApi('t', f.impl).sendFiles('C', [{ path: file('p.txt', 'x') }]).catch((x) => x)
     expect(e).toBeInstanceOf(DiscordApiError)
     expect(e.hint).toContain('Attach Files')
+  })
+})
+
+describe('success with an empty reply', () => {
+  const blank = () => new Response('', { status: 200 })
+  const idAt = (ms: number) => String((BigInt(ms) - 1420070400000n) << 22n)
+  const methods = (f: ReturnType<typeof fake>) => f.calls.map((c) => c.method)
+
+  test('a read is sent again, also when the reply was cut off, and gives up with a clear error', async () => {
+    const f = fake([blank, () => new Response('{"id":"1","us'), json({ id: '1', username: 'bot' })])
+    expect(await createDiscordApi('t', f.impl).getBotUser()).toEqual({ id: '1', username: 'bot' })
+    const g = fake([blank, blank, blank, blank])
+    const err = await createDiscordApi('t', g.impl).listMessages('C', { limit: 5 }).catch((e) => e)
+    expect(err).toBeInstanceOf(EmptyReplyError)
+    expect(err.message).toBe('Discord answered 200 to GET /channels/C/messages with an empty reply')
+    expect(g.calls.length).toBe(4)
+  })
+
+  test('a message is posted again under the same nonce, so Discord keeps one', async () => {
+    const f = fake([blank, json({ id: 'm1' })])
+    expect(await createDiscordApi('t', f.impl).sendMessage('C', 'hi')).toEqual({ id: 'm1' })
+    expect(f.calls[1]!.body).toEqual(f.calls[0]!.body)
+  })
+
+  test('changes that need nothing from the reply count as made, once', async () => {
+    const f = fake([blank, blank])
+    const api = createDiscordApi('t', f.impl)
+    await api.editMessage('C', 'M', 'x')
+    await api.deleteChannel('C')
+    expect(methods(f)).toEqual(['PATCH', 'DELETE'])
+    const g = fake([json({}), blank])
+    expect(await createDiscordApi('t', g.impl).renameThread('T', 'new', { closed: false })).toEqual({ ok: true, name: 'new' })
+  })
+
+  test('createThread finds the thread it made and never asks for another', async () => {
+    const mine = { name: 'fix', parent_id: 'C', owner_id: 'B' }
+    const fresh = idAt(Date.now())
+    const threads = [
+      { ...mine, id: idAt(Date.now() - 3_600_000) },
+      { ...mine, id: fresh },
+      { ...mine, id: idAt(Date.now() + 1), parent_id: 'OTHER' },
+      { ...mine, id: idAt(Date.now() + 1), owner_id: 'U' },
+      { ...mine, id: idAt(Date.now() + 1), name: 'fixed' },
+    ]
+    const f = fake([blank, json({ guild_id: 'G' }), json({ id: 'B', username: 'bot' }), json({ threads })])
+    expect(await createDiscordApi('t', f.impl).createThread('C', 'fix')).toEqual({ id: fresh, name: 'fix' })
+    expect(methods(f)).toEqual(['POST', 'GET', 'GET', 'GET'])
+  })
+
+  test('createThread that cannot find it says the thread may exist', async () => {
+    const f = fake([blank, json({ guild_id: 'G' }), json({ id: 'B', username: 'bot' }), json({ threads: [] })])
+    const err = await createDiscordApi('t', f.impl).createThread('C', 'fix').catch((e) => e)
+    expect(err).toBeInstanceOf(EmptyReplyError)
+    expect(err.message).toContain('the new thread "fix" could not be found')
+    expect(err.hint).toContain('delete it before trying again')
+    expect(methods(f).filter((m) => m === 'POST').length).toBe(1)
+  })
+
+  test('a thread started from a message has the id of that message', async () => {
+    const f = fake([blank])
+    expect(await createDiscordApi('t', f.impl).createThread('C', 'fix', 'M9')).toEqual({ id: 'M9', name: 'fix' })
+    expect(f.calls.length).toBe(1)
+  })
+
+  test('createPrivateChannel finds the channel it made', async () => {
+    const id = idAt(Date.now())
+    const f = fake([blank, json([{ id: idAt(Date.now() + 1), type: 0, name: 'room', permission_overwrites: [] }, { id, type: 0, name: 'room', permission_overwrites: [{ id: 'B' }] }])])
+    expect(await createDiscordApi('t', f.impl).createPrivateChannel({ guildId: 'G', name: 'Room', botId: 'B', memberIds: [] })).toEqual({ id, name: 'room' })
+    expect(methods(f)).toEqual(['POST', 'GET'])
   })
 })
