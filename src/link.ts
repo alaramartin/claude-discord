@@ -256,11 +256,11 @@ async function adoptBranch(
   if (proc.sessionId === project.claudeSessionId) throw new Error('a branch cannot be the project session itself')
   const cwd = proc.cwd ?? project.cwd
 
-  const thread = await api.createThread(project.channelId!, o.name, o.fromMessage)
   const path = findTranscript(deps.claudeHome, proc.sessionId)
   const entries = path ? readEntries(path) : []
   // An explicit --model wins; otherwise the model the adopted session answers with.
   const model = o.model ?? latestModel(entries) ?? settings.model
+  const thread = await api.createThread(project.channelId!, o.name, o.fromMessage)
   const rec = newThreadRecord(project, { name: tname, threadId: thread.id, claudeSessionId: proc.sessionId, cwd, ...settings, model }, deps.now?.() ?? new Date())
   // Nothing the session already did is posted. With no transcript yet, the bridge skips what it shares with the parent.
   const end = lastUuid(entries)
@@ -309,6 +309,18 @@ export type BranchOpts = {
   adopt?: string
 }
 
+/** Take away a thread whose session did not start: deleted, or archived where the bot may not delete. Returns what happened. */
+async function dropThread(api: DiscordApi, thread: { id: string; name: string }): Promise<string> {
+  try {
+    await api.deleteChannel(thread.id)
+    return `The session did not start, so the new thread #${thread.name} was deleted.`
+  } catch {
+    const r = await api.renameThread(thread.id, thread.name, { closed: true })
+    if (r.ok && !r.leftOpen) return `The session did not start, so the new thread #${thread.name} was closed.`
+    return `warning: the session did not start, and the new thread #${thread.name} (${thread.id}) could not be removed. Delete it in Discord.`
+  }
+}
+
 /** Thread in the project channel plus a background fork of the project session that answers there. */
 export async function branchSession(deps: LinkDeps, o: BranchOpts): Promise<SessionRecord> {
   const { registry, api, runner } = deps
@@ -328,21 +340,26 @@ export async function branchSession(deps: LinkDeps, o: BranchOpts): Promise<Sess
     permissionMode: o.mode ?? project.permissionMode,
   }
   if (o.adopt) return adoptBranch(deps, o, project, tname, settings)
-  const thread = await api.createThread(project.channelId, o.name, o.fromMessage)
-
   const root = await runner.gitRoot(project.cwd)
   const worktree = root ? { path: join(root, '.claude', 'worktrees', slug), branch: `worktree-${slug}` } : null
 
-  const fork = await runner.fork({
-    parentSessionId: project.claudeSessionId,
-    cwd: project.cwd,
-    name: tname,
-    worktree: root ? slug : undefined,
-    model: settings.model,
-    effort: settings.effort,
-    mode: settings.permissionMode,
-    prompt: branchPrimer({ project: project.name, threadName: thread.name, worktree, task: o.task }),
-  })
+  const thread = await api.createThread(project.channelId, o.name, o.fromMessage)
+  let fork: Awaited<ReturnType<typeof runner.fork>>
+  try {
+    fork = await runner.fork({
+      parentSessionId: project.claudeSessionId,
+      cwd: project.cwd,
+      name: tname,
+      worktree: root ? slug : undefined,
+      model: settings.model,
+      effort: settings.effort,
+      mode: settings.permissionMode,
+      prompt: branchPrimer({ project: project.name, threadName: thread.name, worktree, task: o.task }),
+    })
+  } catch (err) {
+    deps.out(await dropThread(api, thread))
+    throw err
+  }
 
   const rec = newThreadRecord(
     project,
