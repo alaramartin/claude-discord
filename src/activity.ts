@@ -3,6 +3,7 @@
  * progress message per long turn. Everything here is best effort: Discord calls run off the delivery
  * queue, and a failed call is logged and ignored.
  */
+import type { Attachment } from './attachments'
 import type { ChatPort } from './bridge'
 import type { Inflight, Registry } from './registry'
 import { sawFold, type Entry } from './transcript'
@@ -21,7 +22,7 @@ export type Square = (typeof SQUARE)[keyof typeof SQUARE]
 export type MessageRef = { chatId: string; messageId: string }
 export type Stage = NonNullable<Inflight['stage']>
 
-type Mark = MessageRef & { session: string; emoji: Square | null; stage: Stage; text?: string; msgId?: string; chain: Promise<void> }
+type Mark = MessageRef & { session: string; emoji: Square | null; stage: Stage; text?: string; msgId?: string; attachments?: Attachment[]; chain: Promise<void> }
 
 type Turn = {
   /** When the turn started, ms. */
@@ -66,6 +67,8 @@ export type Leftover = {
   ref: MessageRef
   text: string
   how: 'again' | 'resend' | 'follow'
+  /** For 'again': attachments the previous process had not finished downloading. */
+  attachments?: Attachment[]
   /** For 'follow': the inbox msg_id it went under, when it went through the inbox. */
   msgId?: string
   /** For 'follow': transcript entries after its hand-over, as read by the settle. */
@@ -95,7 +98,7 @@ export function createActivity(deps: ActivityDeps) {
     const list: Inflight[] = []
     for (const m of marks.values()) {
       if (m.session !== session || !m.emoji) continue
-      list.push({ chatId: m.chatId, messageId: m.messageId, emoji: m.emoji, stage: m.stage, ...(m.text ? { text: m.text } : {}), ...(m.msgId ? { msgId: m.msgId } : {}) })
+      list.push({ chatId: m.chatId, messageId: m.messageId, emoji: m.emoji, stage: m.stage, ...(m.text ? { text: m.text } : {}), ...(m.msgId ? { msgId: m.msgId } : {}), ...(m.attachments?.length ? { attachments: m.attachments } : {}) })
     }
     try {
       registry.setInflight(session, list)
@@ -108,7 +111,7 @@ export function createActivity(deps: ActivityDeps) {
    * Show one square on a message, replacing the bot's previous one (null removes it), and record how
    * far the message has got.
    */
-  function mark(session: string, ref: MessageRef, emoji: Square | null, at: { stage?: Stage; text?: string; msgId?: string } = {}): void {
+  function mark(session: string, ref: MessageRef, emoji: Square | null, at: { stage?: Stage; text?: string; msgId?: string; attachments?: Attachment[] } = {}): void {
     let m = marks.get(ref.messageId)
     if (!m) {
       m = { ...ref, session, emoji: null, stage: 'held', chain: Promise.resolve() }
@@ -117,6 +120,7 @@ export function createActivity(deps: ActivityDeps) {
     if (at.stage) m.stage = at.stage
     if (at.text !== undefined) m.text = at.text
     if (at.msgId !== undefined) m.msgId = at.msgId
+    if (at.attachments !== undefined) m.attachments = at.attachments
     const prev = m.emoji
     if (prev !== emoji) {
       m.emoji = emoji
@@ -132,9 +136,9 @@ export function createActivity(deps: ActivityDeps) {
     persist(session)
   }
 
-  /** A message held for a session until it is free. */
-  function hold(session: string, ref: MessageRef, text: string): void {
-    mark(session, ref, SQUARE.waiting, { stage: 'held', text })
+  /** A message held for a session until it is free. `attachments` are those still being downloaded. */
+  function hold(session: string, ref: MessageRef, text: string, attachments: Attachment[] = []): void {
+    mark(session, ref, SQUARE.waiting, { stage: 'held', text, attachments })
   }
 
   /** Stop following a message without any Discord call: it was deleted there. */
@@ -278,7 +282,7 @@ export function createActivity(deps: ActivityDeps) {
     const out: Leftover[] = []
     for (const i of list) {
       const ref = { chatId: i.chatId, messageId: i.messageId }
-      marks.set(i.messageId, { ...ref, session, emoji: i.emoji as Square, stage: i.stage ?? 'held', text: i.text, msgId: i.msgId, chain: Promise.resolve() })
+      marks.set(i.messageId, { ...ref, session, emoji: i.emoji as Square, stage: i.stage ?? 'held', text: i.text, msgId: i.msgId, attachments: i.attachments, chain: Promise.resolve() })
       const startAt = ownTurnStart(entries, i)
       if (startAt >= 0) {
         const start = entries[startAt]
@@ -320,7 +324,7 @@ export function createActivity(deps: ActivityDeps) {
         continue
       }
       mark(session, ref, SQUARE.waiting, { stage: 'held', msgId: '' })
-      out.push({ ref, text: i.text, how: 'again' })
+      out.push({ ref, text: i.text, how: 'again', ...(i.attachments?.length ? { attachments: i.attachments } : {}) })
     }
     const again = out.filter((l) => l.how !== 'follow').length
     const follow = out.length - again

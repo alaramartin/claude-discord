@@ -9,17 +9,8 @@
 import { readFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { join } from 'node:path'
+import { isDiscordUrl } from './proxy-hosts'
 import { homeDir } from './registry'
-
-const DISCORD_HOST = /(^|\.)(discord\.com|discord\.gg|discordapp\.com|discordapp\.net)$/
-
-export function isDiscordUrl(url: string): boolean {
-  try {
-    return DISCORD_HOST.test(new URL(url).hostname)
-  } catch {
-    return false
-  }
-}
 
 export function configuredProxy(env: Record<string, string | undefined> = process.env): string | null {
   if (env.CLAUDE_DISCORD_PROXY) return env.CLAUDE_DISCORD_PROXY

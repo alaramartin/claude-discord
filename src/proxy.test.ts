@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { configuredProxy, isDiscordUrl, isListening, warmUp } from './proxy'
+import { configuredProxy, isListening, warmUp } from './proxy'
+import { isDiscordUrl } from './proxy-hosts'
 
 describe('proxy', () => {
   test('only Discord hosts count', () => {

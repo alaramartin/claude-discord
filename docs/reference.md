@@ -156,6 +156,17 @@ State lives in `~/.claude/channels/claude-discord/`, or `CLAUDE_DISCORD_HOME`: t
 
 The message is handed over once. If `claude --bg` fails and, within 10 seconds, no process and no transcript entry for the message appear, the message goes as a headless turn. If `claude --bg` succeeded or timed out but the message never shows up in the transcript, it is marked 🟥 with a note and not sent again. If Claude Code reports starting a copy under a new session id, the record follows the copy and the old job record is removed once nothing runs it.
 
+**Attachments.** The bridge downloads the files people attach and adds each one's path to the message, after its Discord URL: `shot.png (image/png, 84KB) https://cdn.discordapp.com/... (saved as <path>)`. The download goes through the proxy when one is set up. Messages from catch-up get the same treatment, and a download cut off by a bridge restart is done again. A message waits for its files, and later messages wait behind it.
+
+- Each message's files go in their own folder under `~/.claude/channels/claude-discord/attachments`, readable only by you. File names are reduced to letters, digits, dots, hyphens and underscores, with a number in front. Folders are removed after 7 days.
+- The limits are 10 files per message, 25 MB per file and 50 MB per message. Only `https` addresses on Discord are fetched, and certificates are always checked.
+- A file must arrive at the size Discord gave for it. Each file gets two tries of up to a minute.
+- A file over a limit, or one that fails twice, is listed with the reason, such as `(not downloaded: larger than 25 MB)`, and the URL is still there.
+- Sessions are told to treat the files as data from whoever sent them, and to run nothing in them unless you ask. `prime` sends that rule to a session that is already linked.
+- In the "ask" mode, Claude Code can ask for approval before it opens a file outside the project.
+
+Files attached to messages in #ideas and #feedback are not passed on to the task.
+
 **Deleted messages.** Deleting a message that is still waiting (🟨) cancels it, whoever deletes it. Claude never sees it, nothing is posted about it, and the next message moves up. This holds for a message waiting to be sent again after a turn caught it too. A message Claude is already working on (🟦) is not stopped by deleting it; its turn runs to the end and the reply is posted as usual.
 
 **Turn ends.** A turn counts as done when Claude Code writes its end-of-turn entry, when the next turn starts, or when the session is idle or gone with no new transcript entries for 5 seconds.
