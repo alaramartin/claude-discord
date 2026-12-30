@@ -314,6 +314,12 @@ export type BranchOpts = {
   adopt?: string
 }
 
+/** First line of a new thread whose session has been started on a task. */
+export function startedText(task: string): string {
+  const text = task.trim().replace(/\s+/g, ' ')
+  return `Claude has started on this: ${text.length > 300 ? text.slice(0, 299).trimEnd() + '…' : text}`
+}
+
 /** Take away a thread whose session did not start: deleted, or archived where the bot may not delete. Returns what happened. */
 async function dropThread(api: DiscordApi, thread: { id: string; name: string }): Promise<string> {
   try {
@@ -372,6 +378,11 @@ export async function branchSession(deps: LinkDeps, o: BranchOpts): Promise<Sess
     deps.now?.() ?? new Date(),
   )
   registry.put(rec)
+  if (o.task?.trim()) {
+    await api
+      .sendMessage(thread.id, startedText(o.task))
+      .catch((err) => deps.out(`warning: could not post the first line in the thread: ${err instanceof Error ? err.message : err}`))
+  }
   for (const line of await addThreadMembers(deps, project, thread.id)) deps.out(`warning: ${line}`)
   deps.out(
     `Branch ${tname}: thread #${thread.name} (${thread.id}), session ${fork.sessionId}${worktree ? `, worktree ${worktree.path}` : ''}. It answers in the thread.`,

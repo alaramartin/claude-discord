@@ -35,7 +35,7 @@ The optional cloud part adds a small Cloudflare Worker that checks Discord every
 
 **Bring someone in.** `claude-discord channel invite <their Discord username>` adds them. If they are not in your server yet, the command prints an invite link to send them. `channel remove <username>` takes them out again.
 
-**Branch off.** Ask Claude in the channel to branch, for example "branch this into a thread and try the other approach". It opens a thread with its own Claude session in its own git worktree, and that session answers in the thread.
+**Branch off.** Ask Claude in the channel to branch, for example "branch this into a thread and try the other approach". It opens a thread with its own Claude session in its own git worktree, and that session answers in the thread. When you say what the branch is for, it starts on that right away and the thread's first line says so.
 
 **Close a thread.** Send `/close`, `close this thread` or `close the thread` in a branch thread or a task thread, or `/close <thread name>` in the project channel. The bot stops the thread's session, posts a short note and archives the thread. Its worktree is removed when nothing in it is uncommitted or unpushed. Otherwise the worktree stays where it is, and the note gives its path and the reason. Its local git branch is deleted when its pull request is merged or the branch is in the default branch, and kept otherwise, with the reason in the note. A closed task is marked 🚫, unless it is done or has an open pull request, which it keeps following. Send `/done` instead to mark the task done (✅) and close its thread.
 

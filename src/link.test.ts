@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { join } from 'path'
-import { branchPrimer, branchSession, START_NOW, formatWhen, historyMessages, linkPrimer, linkSession, primeSession, threadPrimer, type LinkDeps } from './link'
+import { branchPrimer, branchSession, START_NOW, formatWhen, historyMessages, linkPrimer, linkSession, primeSession, startedText, threadPrimer, type LinkDeps } from './link'
 import { openRegistry, type Registry } from './registry'
 import { readEntries } from './transcript'
 import { fakeApi, fakeClaudeHome, fakeRunner, record, tempDir } from './testing'
@@ -140,6 +140,33 @@ describe('branch', () => {
       expect(p).toEndWith('Reply with one short line saying the branch is ready.')
       expect(p).not.toContain(START_NOW)
     }
+  })
+
+  test('a thread with a task opens with a line naming it, once the session runs', async () => {
+    const t = deps()
+    const sent = () => t.calls.filter((c) => c.fn === 'sendMessage').map((c) => c.args.slice(0, 2))
+    await branchSession(t.d, { session: 'site', name: 'a', task: 'fix the\nlogin form' })
+    expect(sent()).toEqual([['TH1', 'Claude has started on this: fix the login form']])
+    await branchSession(t.d, { session: 'site', name: 'b' })
+    expect(sent().length).toBe(1)
+    expect(startedText('word '.repeat(200)).length).toBeLessThan(340)
+
+    t.d.api.sendMessage = async () => {
+      throw new Error('Missing Permissions')
+    }
+    const rec = await branchSession(t.d, { session: 'site', name: 'c', task: 'x' })
+    expect(reg.get(rec.name)).toEqual(rec)
+    expect(t.out).toContain('warning: could not post the first line in the thread: Missing Permissions')
+
+    t.d.runner.fork = async () => {
+      throw new Error('no fork')
+    }
+    const before = t.calls.length
+    t.d.api.sendMessage = async () => {
+      throw new Error('posted before the session ran')
+    }
+    await expect(branchSession(t.d, { session: 'site', name: 'd', task: 'x' })).rejects.toThrow('no fork')
+    expect(t.calls.slice(before).map((c) => c.fn)).toEqual(['createThread', 'deleteChannel'])
   })
 
   test('from a thread session, branches off its project; refuses when paused', async () => {
