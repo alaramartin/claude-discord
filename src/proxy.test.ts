@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { configuredProxy, isDiscordUrl, isListening } from './proxy'
+import { configuredProxy, isDiscordUrl, isListening, warmUp } from './proxy'
 
 describe('proxy', () => {
   test('only Discord hosts count', () => {
@@ -17,5 +17,26 @@ describe('proxy', () => {
 
   test('a proxy nothing listens on is not used', async () => {
     expect(await isListening('http://127.0.0.1:1')).toBe(false)
+  })
+
+  test('the warm-up asks for the gateway once, without a token', async () => {
+    const calls: [string, RequestInit | undefined][] = []
+    await warmUp(async (url, init) => {
+      calls.push([url, init])
+      return new Response('{}')
+    })
+    expect(calls.map(([url]) => url)).toEqual(['https://discord.com/api/v10/gateway'])
+    expect(new Headers(calls[0]![1]?.headers).has('authorization')).toBe(false)
+  })
+
+  test('a warm-up that fails or takes too long is ignored', async () => {
+    await warmUp(() => {
+      throw new Error('refused')
+    })
+    await warmUp(
+      (_url, init) =>
+        new Promise((_resolve, reject) => init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason))),
+      10,
+    )
   })
 })

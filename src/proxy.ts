@@ -3,6 +3,8 @@
  * CLAUDE_DISCORD_PROXY, or the `proxy` file in the claude-discord home folder. Without either, or when
  * nothing is listening there, connections are direct. Only Discord hosts go through the proxy. Import
  * this before anything that loads discord.js, which keeps its own reference to `fetch` and `WebSocket`.
+ * The first authenticated request a process sends through the proxy can come back with an empty body,
+ * so importing this with a proxy in use first makes one plain request with no token.
  */
 import { readFileSync } from 'node:fs'
 import { connect } from 'node:net'
@@ -42,6 +44,19 @@ export function isListening(proxy: string): Promise<boolean> {
   })
 }
 
+/** One throwaway request, read to the end, so the connection is open before anything that matters. */
+export async function warmUp(
+  fetchImpl: (url: string, init?: RequestInit) => Promise<Response> = fetch,
+  timeoutMs = 3000,
+): Promise<void> {
+  try {
+    const res = await fetchImpl('https://discord.com/api/v10/gateway', { signal: AbortSignal.timeout(timeoutMs) })
+    await res.arrayBuffer()
+  } catch {
+    // The requests that follow report their own failures.
+  }
+}
+
 function install(proxy: string): void {
   const plainFetch = globalThis.fetch
   globalThis.fetch = Object.assign(
@@ -61,4 +76,7 @@ function install(proxy: string): void {
 }
 
 const proxy = configuredProxy()
-if (proxy && (await isListening(proxy))) install(proxy)
+if (proxy && (await isListening(proxy))) {
+  install(proxy)
+  await warmUp()
+}
