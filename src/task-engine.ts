@@ -17,6 +17,7 @@ import { parsePrUrl, sameRepo } from './github'
 import type { LiveSession } from './inbox'
 import { isAside, isNote, isThumbsUp, parseIdea, stripNoteMarkers } from './ideas'
 import { expandHome, findCandidates, guessProject, matchProject, parseProjectAnswer, type Candidate } from './projects'
+import { START_NOW } from './link'
 import { slugify, uniqueName, type Config, type Registry, type SessionRecord } from './registry'
 import type { Runner } from './runner'
 import { parsePrMarker } from './cloud-core'
@@ -413,6 +414,7 @@ export function createTaskEngine(deps: TaskEngineDeps) {
       ...(t.mode === 'pr' ? [noPrSteps()] : []),
       ownerOnlySteps(),
       'Your end-of-turn replies are posted in the task\'s Discord thread, so keep them short and readable there.',
+      START_NOW,
     ].join('\n\n')
   }
 

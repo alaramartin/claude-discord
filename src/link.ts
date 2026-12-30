@@ -68,12 +68,17 @@ export function threadPrimer(o: { project: string; threadName: string }): string
   return `${TOOL_PREFIX} You are a branch of the session "${o.project}" and you answer in the Discord thread #${o.threadName}. ${DISCORD_RULES} Reply with one short line saying you have these rules.`
 }
 
+/** Ends the first prompt of every session that is started with a task, so the work happens in that first turn. */
+export const START_NOW =
+  'Start on the task now, in this turn. Do not end the turn after an acknowledgement or a plan. Keep working until the task is done or you need something from the owner, and only then end the turn, saying what you did or what you need.'
+
 export function branchPrimer(o: { project: string; threadName: string; worktree: { path: string; branch: string } | null; task?: string }): string {
   const where = o.worktree
     ? `You work in the git worktree ${o.worktree.path} on branch ${o.worktree.branch}, separate from the project's own checkout.`
     : 'You work in the same folder as the project session (it is not a git repository, so there is no separate worktree).'
-  const task = o.task ? ` What this branch is for: ${o.task}` : ''
-  return `${TOOL_PREFIX} You are a branch of the session "${o.project}", forked from its conversation, and you answer in the Discord thread #${o.threadName}. ${where} ${DISCORD_RULES}${task} Reply with one short line saying the branch is ready and what it will work on.`
+  const task = o.task?.trim()
+  const end = task ? `The task of this branch: ${task}\n\n${START_NOW}` : 'Reply with one short line saying the branch is ready.'
+  return `${TOOL_PREFIX} You are a branch of the session "${o.project}", forked from its conversation, and you answer in the Discord thread #${o.threadName}. ${where} ${DISCORD_RULES} ${end}`
 }
 
 /** "10 Dec 2026 at 04:43" in the given time zone. */

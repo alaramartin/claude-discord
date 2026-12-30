@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { join } from 'path'
-import { branchPrimer, branchSession, formatWhen, historyMessages, linkPrimer, linkSession, primeSession, threadPrimer, type LinkDeps } from './link'
+import { branchPrimer, branchSession, START_NOW, formatWhen, historyMessages, linkPrimer, linkSession, primeSession, threadPrimer, type LinkDeps } from './link'
 import { openRegistry, type Registry } from './registry'
 import { readEntries } from './transcript'
 import { fakeApi, fakeClaudeHome, fakeRunner, record, tempDir } from './testing'
@@ -126,6 +126,20 @@ describe('branch', () => {
     expect(fork.prompt).toContain('fix the login form')
     expect(rec).toMatchObject({ name: 'site--fix-login', kind: 'thread', parent: 'site', claudeSessionId: 'fork-sid', channelId: 'CH1', threadId: 'TH1', model: 'haiku' })
     expect(reg.getCursor('site--fix-login')).toBeNull()
+  })
+
+  test('with a task the first prompt says to start it now; without one it asks for a ready line', async () => {
+    const t = deps()
+    await branchSession(t.d, { session: 'site', name: 'a', task: 'fix the login form' })
+    await branchSession(t.d, { session: 'site', name: 'b' })
+    await branchSession(t.d, { session: 'site', name: 'c', task: '  ' })
+    const [withTask, without, blank] = t.runs.filter((r) => r.fn === 'fork').map((r) => (r.opts as any).prompt as string)
+    expect(withTask).toEndWith(`The task of this branch: fix the login form\n\n${START_NOW}`)
+    expect(withTask).not.toContain('Reply with one short line')
+    for (const p of [without, blank]) {
+      expect(p).toEndWith('Reply with one short line saying the branch is ready.')
+      expect(p).not.toContain(START_NOW)
+    }
   })
 
   test('from a thread session, branches off its project; refuses when paused', async () => {
