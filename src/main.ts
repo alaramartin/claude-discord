@@ -1,3 +1,5 @@
+import { join } from 'path'
+import { createAttachmentStore } from './attachments'
 import { createBridge, loggedChat, type ChatMessage, type ChatPort } from './bridge'
 import { createCatchUp } from './catchup'
 import { realDeps, runCli } from './cli'
@@ -44,6 +46,7 @@ async function runBridge(token: string): Promise<void> {
     .catch((err) => log(`bot user: ${err}`))
   let cloud: CloudBridge | null = null
   const github = createGitHub(run)
+  const attachments = createAttachmentStore({ dir: join(homeDir(), 'attachments'), log })
   const bridge = createBridge({
     registry,
     claudeHome: claudeHome(),
@@ -51,6 +54,7 @@ async function runBridge(token: string): Promise<void> {
     chat,
     log,
     github,
+    saveAttachments: attachments.save,
     onTurnEnd: (s) => engine?.onTurnEnd(s),
     isTask: (name) => tasks.list().some((t) => t.record === name),
     taskClosing: (name) => engine?.closingTask(name) ?? [],
@@ -136,7 +140,10 @@ async function runBridge(token: string): Promise<void> {
     engine!.tick().catch((err) => log(`tasks: ${err}`))
     catchUp.tick().catch((err) => log(`catch-up: ${err}`))
   }, 2000)
+  attachments.sweep()
+  const sweepTimer = setInterval(attachments.sweep, 60 * 60_000)
   const stop = () => {
+    clearInterval(sweepTimer)
     clearInterval(timer)
     clearInterval(tasksTimer)
     log('stopping')

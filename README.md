@@ -59,6 +59,8 @@ The optional cloud part adds a small Cloudflare Worker that checks Discord every
 
 Commands work with `!` as well as `/`. From your Mac, `claude-discord set model|effort|mode <value>` and `claude-discord channel off|on` do the same.
 
+**Send Claude a file or screenshot.** Attach it to your message. The bridge downloads it and Claude opens it from the Mac.
+
 **Get a file or screenshot.** Ask Claude for it in the channel. It posts files with `claude-discord send`.
 
 ## What the reactions mean

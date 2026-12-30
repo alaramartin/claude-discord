@@ -1,3 +1,4 @@
+import type { Attachment } from './attachments'
 import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs'
 import { homedir } from 'os'
 import { join } from 'path'
@@ -106,6 +107,8 @@ export type Inflight = {
   /** The text given to the session, so a message that never got its turn can be sent again. */
   text?: string
   msgId?: string
+  /** Attachments still being downloaded; gone once `text` says where they are. */
+  attachments?: Attachment[]
 }
 
 /** State directory: env CLAUDE_DISCORD_HOME, else ~/.claude/channels/claude-discord. */

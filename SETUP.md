@@ -133,7 +133,7 @@ Run a local HTTP proxy that gets through the block (for example [SpoofDPI](https
 echo http://127.0.0.1:8080 > ~/.claude/channels/claude-discord/proxy
 ```
 
-Restart the bridge. It and the `claude-discord` commands then reach Discord through the proxy whenever the proxy is running. All other traffic goes direct.
+Restart the bridge. It and the `claude-discord` commands then reach Discord through the proxy whenever the proxy is running. That includes files people attach, which the bridge downloads for the session. All other traffic goes direct.
 
 ## Link a first session
 

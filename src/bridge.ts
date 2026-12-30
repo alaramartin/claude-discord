@@ -1,5 +1,6 @@
 import { existsSync, realpathSync, statSync } from 'fs'
 import { randomUUID } from 'crypto'
+import { attachmentLine, withSaved, type Attachment, type SavedAttachment } from './attachments'
 import { createActivity, SQUARE, type Leftover, type MessageRef } from './activity'
 import { turnSignal } from './turns'
 import { findLive, hostOf, inject as injectSocket, liveSessions, type LiveSession } from './inbox'
@@ -29,8 +30,6 @@ import {
   type Entry,
   type TailerOpts,
 } from './transcript'
-
-export type Attachment = { name: string; type?: string | null; size: number; url: string }
 
 export type ChatMessage = {
   id: string
@@ -97,6 +96,8 @@ export type BridgeDeps = {
    * anyway, before the message goes as a headless turn instead.
    */
   wakeGraceMs?: number
+  /** Downloads a message's attachments and says where each one is. Without it, sessions get only the URLs. */
+  saveAttachments?: (messageId: string, list: Attachment[]) => Promise<SavedAttachment[]>
   /** Whether a record belongs to a task from #ideas or #feedback. */
   isTask?: (name: string) => boolean
   /** A task thread is closing: settle the task's state and return lines for the closing note. */
@@ -129,14 +130,7 @@ export { cleanName, neutralise } from './label'
  * the only place that says who is speaking; nothing a person on Discord controls can produce another one.
  */
 export function formatInbound(m: { chatName: string; authorName: string; role: 'owner' | 'member'; content: string; attachments: Attachment[] }): string {
-  let text = `${DISCORD_PREFIX}#${cleanName(m.chatName)} · ${cleanName(m.authorName)} (${m.role})] ${neutralise(m.content)}`
-  if (m.attachments.length > 0) {
-    const list = m.attachments
-      .map((a) => `${cleanName(a.name).replace(/;/g, '_')} (${cleanName(a.type ?? 'unknown')}, ${Math.max(1, Math.round(a.size / 1024))}KB) ${neutralise(a.url).replace(/\s/g, '')}`)
-      .join('; ')
-    text += `\nAttachments: ${list}`
-  }
-  return text
+  return `${DISCORD_PREFIX}#${cleanName(m.chatName)} · ${cleanName(m.authorName)} (${m.role})] ${neutralise(m.content)}${attachmentLine(m.attachments)}`
 }
 
 /** Discord text for a transcript item. */
@@ -271,13 +265,23 @@ export function createBridge(deps: BridgeDeps) {
   const RECENT_DELETE_MS = 60_000
   const RECENT_DELETE_MAX = 1000
 
-  /** Queue a Discord message for its session. A deletion before it is handed to Claude cancels it. */
-  function queueMessage(name: string, chatId: string, text: string, ref: MessageRef): void {
+  /**
+   * Queue a Discord message for its session. A deletion before it is handed to Claude cancels it.
+   * Attachments download at once, while the message keeps its place in the queue, and their paths go
+   * into the text before it is delivered.
+   */
+  function queueMessage(name: string, chatId: string, text: string, ref: MessageRef, attachments: Attachment[] = []): void {
+    const saving = attachments.length ? saveAttachments(ref.messageId, attachments) : null
     take(ref.messageId)
     queued.set(ref.messageId, (queued.get(ref.messageId) ?? 0) + 1)
     void enqueue(name, async () => {
       try {
-        await deliver(name, chatId, text, ref)
+        let body = text
+        if (saving) {
+          body = withSaved(text, attachments, await saving)
+          if (!cancelled.has(ref.messageId)) activity.hold(name, ref, body)
+        }
+        await deliver(name, chatId, body, ref)
       } finally {
         const left = (queued.get(ref.messageId) ?? 1) - 1
         if (left > 0) queued.set(ref.messageId, left)
@@ -287,6 +291,16 @@ export function createBridge(deps: BridgeDeps) {
         }
       }
     })
+  }
+
+  async function saveAttachments(messageId: string, list: Attachment[]): Promise<SavedAttachment[]> {
+    if (!deps.saveAttachments) return list
+    try {
+      return await deps.saveAttachments(messageId, list)
+    } catch (err) {
+      log(`message ${messageId}: saving attachments: ${err instanceof Error ? err.message : err}`)
+      return list.map((a) => ({ ...a, problem: 'the download failed' }))
+    }
   }
 
   /**
@@ -942,8 +956,8 @@ export function createBridge(deps: BridgeDeps) {
       return
     }
     const ref = { chatId: msg.chatId, messageId: msg.id }
-    activity.hold(r.deliverTo, ref, text)
-    queueMessage(r.deliverTo, msg.chatId, text, ref)
+    activity.hold(r.deliverTo, ref, text, msg.attachments)
+    queueMessage(r.deliverTo, msg.chatId, text, ref, msg.attachments)
   }
 
   /**
@@ -1086,7 +1100,7 @@ export function createBridge(deps: BridgeDeps) {
             if (m.how === 'follow') {
               const path = cur.tailer.path
               void enqueue(rec.name, () => followLeftover(rec.name, m, path, from))
-            } else queueMessage(rec.name, m.ref.chatId, m.how === 'resend' && !m.text.endsWith(RESENT_NOTE) ? m.text + RESENT_NOTE : m.text, m.ref)
+            } else queueMessage(rec.name, m.ref.chatId, m.how === 'resend' && !m.text.endsWith(RESENT_NOTE) ? m.text + RESENT_NOTE : m.text, m.ref, m.attachments)
           }
         }
         await drain(rec, cur.tailer, records)
